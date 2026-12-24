@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Testing & caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# FreeAdapt runtime sessions & temporary logs
+.freeadapt/
+*.tmp
+
+# Keep the 3 published benchmark runs cited in BENCHMARK_REPORT.md; ignore new local runs
+benchmarks/runs/*
+!benchmarks/runs/run-20261224-115433/
+!benchmarks/runs/run-20261224-122001/
+!benchmarks/runs/run-20261224-140518/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/

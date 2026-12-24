@@ -1,0 +1,2 @@
+- Math/compute without workspace files: run one `python3 -c` command and reply with the result only.
+- Workspace Python edits: inspect with `head -n 200 /workspace/*.py` in turn 1, patch and run `quick_check.sh` in turn 2, then reply in 1-2 sentences.

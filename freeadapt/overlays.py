@@ -1,0 +1,239 @@
+"""Mixture-of-Harnesses overlay loader, 0-VRAM ingress router, and deterministic hooks."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from freeadapt.engine import LocalEngineClient
+from freeadapt.sandbox import BwrapBashSandbox, ExecResult
+
+MAX_OVERLAY_CHARS = 4_800  # ~1,200 tokens hard ceiling per 2607.08938v1 + Freehand balance.
+
+
+@dataclass(slots=True)
+class Overlay:
+    name: str
+    description: str
+    overlay_text: str = ""
+    bin_dir: Path | None = None
+    verifier_path: Path | None = None
+    keywords: list[str] = field(default_factory=list)
+    tool_manifest: list[str] = field(default_factory=list)
+    source_dir: Path | None = None
+
+    def render_prompt_delta(self) -> str:
+        parts: list[str] = []
+        if self.overlay_text:
+            parts.append(self.overlay_text.strip()[:MAX_OVERLAY_CHARS])
+        if self.tool_manifest:
+            lines = "\n".join(f"- {line}" for line in self.tool_manifest)
+            parts.append(f"Overlay CLI tools on PATH:\n{lines}")
+        return "\n\n".join(parts)
+
+
+OPEN_OVERLAY = Overlay(
+    name="open",
+    description="Open-ended or novel task best solved by Pure Freehand with zero preset overlay.",
+)
+
+
+def _load_overlay_dir(d: Path) -> Overlay | None:
+    if not d.is_dir():
+        return None
+    meta_file = d / "overlay.json"
+    meta: dict[str, Any] = {}
+    if meta_file.is_file():
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+
+    md_file = d / "overlay.md"
+    overlay_text = md_file.read_text(encoding="utf-8") if md_file.is_file() else ""
+    bin_dir = d / "bin" if (d / "bin").is_dir() else None
+    verifier = d / "verifier.py" if (d / "verifier.py").is_file() else None
+
+    manifest: list[str] = list(meta.get("tools") or [])
+    if not manifest and bin_dir:
+        for script in sorted(bin_dir.iterdir()):
+            if script.is_file() and not script.name.startswith("."):
+                manifest.append(script.name)
+
+    return Overlay(
+        name=str(meta.get("name") or d.name),
+        description=str(meta.get("description") or f"Task cluster overlay: {d.name}"),
+        overlay_text=overlay_text,
+        bin_dir=bin_dir,
+        verifier_path=verifier,
+        keywords=[str(k).lower() for k in (meta.get("keywords") or [])],
+        tool_manifest=manifest,
+        source_dir=d,
+    )
+
+
+def discover_overlays(harnesses_dir: Path, model_id: str) -> dict[str, Overlay]:
+    """Load overlays from harnesses/_default/ overridden by harnesses/<model_id>/."""
+    found: dict[str, Overlay] = {"open": OPEN_OVERLAY}
+    safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_id).strip("_")
+    for root in (harnesses_dir / "_default", harnesses_dir / safe_model):
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            ov = _load_overlay_dir(child)
+            if ov:
+                found[ov.name] = ov
+    return found
+
+
+def load_overlay(harnesses_dir: Path, model_id: str, name: str) -> Overlay:
+    overlays = discover_overlays(harnesses_dir, model_id)
+    if name not in overlays:
+        raise KeyError(f"Unknown overlay {name!r}; available: {sorted(overlays)}")
+    return overlays[name]
+
+
+class IngressRouter:
+    """0-VRAM task-cluster router: Ignis /v1/systemone primary, deterministic rule fallback."""
+
+    def __init__(self, harnesses_dir: Path, *, min_confidence: float = 0.65) -> None:
+        self.harnesses_dir = harnesses_dir
+        self.min_confidence = min_confidence
+
+    def route(
+        self,
+        task: str,
+        client: LocalEngineClient,
+        *,
+        forced_overlay: str | None = None,
+    ) -> tuple[Overlay, str]:
+        caps = client.discover()
+        overlays = discover_overlays(self.harnesses_dir, caps.model_id)
+
+        if forced_overlay:
+            if forced_overlay not in overlays:
+                raise KeyError(f"Requested overlay {forced_overlay!r} not found in {sorted(overlays)}")
+            return overlays[forced_overlay], f"forced:{forced_overlay}"
+
+        if len(overlays) <= 1:
+            return OPEN_OVERLAY, "only_open"
+
+        # Primary 0-VRAM router on Ignis via POST /v1/systemone.
+        if caps.supports_systemone:
+            criteria = {name: ov.description for name, ov in overlays.items()}
+            choice, conf, reason = client.systemone_choice(
+                state=task[:2000],
+                instructions=(
+                    "Choose the single best harness overlay for this task. "
+                    "Choose 'open' if the task is general or does not clearly match a specialized cluster."
+                ),
+                criteria=criteria,
+            )
+            if choice in overlays and conf >= self.min_confidence:
+                return overlays[choice], f"systemone:{choice}({conf:.2f})"
+            fallback_ov, fb_reason = self._rule_route(task, overlays)
+            return fallback_ov, f"systemone_fallback({reason},{choice},{conf:.2f})->{fb_reason}"
+
+        # Secondary 0-VRAM semantic router on Basalt via native response_format json_schema.
+        if caps.supports_response_format:
+            criteria = {name: ov.description for name, ov in overlays.items()}
+            choice, conf, reason = client.structured_choice(
+                state=task[:2000],
+                instructions=(
+                    "Choose the single best harness overlay for this task. "
+                    "Choose 'open' if the task is general or does not clearly match a specialized cluster."
+                ),
+                criteria=criteria,
+            )
+            if choice in overlays and conf >= self.min_confidence:
+                return overlays[choice], f"json_schema:{choice}"
+            fallback_ov, fb_reason = self._rule_route(task, overlays)
+            return fallback_ov, f"json_schema_fallback({reason},{choice})->{fb_reason}"
+
+        return self._rule_route(task, overlays)
+
+    @staticmethod
+    def _rule_route(task: str, overlays: dict[str, Overlay]) -> tuple[Overlay, str]:
+        low = task.lower()
+        best_name = "open"
+        best_hits = 0
+        for name, ov in overlays.items():
+            if name == "open" or not ov.keywords:
+                continue
+            hits = sum(1 for kw in ov.keywords if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", low))
+            if hits > best_hits:
+                best_hits = hits
+                best_name = name
+        return overlays[best_name], f"rules:{best_name}({best_hits})"
+
+
+class HookEngine:
+    """Deterministic anti-loop guard and on-stop verifier gate (no LLM reminders)."""
+
+    def __init__(
+        self,
+        overlay: Overlay,
+        *,
+        loop_repeat_threshold: int = 3,
+        max_verifier_repairs: int = 2,
+    ) -> None:
+        self.overlay = overlay
+        self.loop_repeat_threshold = loop_repeat_threshold
+        self.max_verifier_repairs = max_verifier_repairs
+        self._recent_calls: list[tuple[str, int]] = []
+        self.repair_cycles = 0
+
+    @staticmethod
+    def _normalize_cmd(command: str) -> str:
+        return " ".join(command.split())
+
+    def check_post_command(self, command: str, exit_code: int) -> str | None:
+        """Detect identical command+exit_code repetition and return a 1-line factual signal."""
+        sig = (self._normalize_cmd(command), int(exit_code))
+        self._recent_calls.append(sig)
+        k = self.loop_repeat_threshold
+        if len(self._recent_calls) >= k and len(set(self._recent_calls[-k:])) == 1:
+            return (
+                f"[harness] loop_detected: identical command repeated {k}x with exit {exit_code}. "
+                "Inspect inputs or switch strategy."
+            )
+        return None
+
+    def run_on_stop_verifier(
+        self,
+        sandbox: BwrapBashSandbox,
+        *,
+        turn: int,
+        candidate_answer: str = "",
+        task: str = "",
+    ) -> tuple[bool, str]:
+        """Run overlay's deterministic verifier.py in sandbox before allowing task completion.
+
+        Stages /freehand/candidate_answer.txt and /freehand/task.txt so verifiers can inspect
+        both /workspace files and the candidate final reply. Returns (allow_stop, feedback_message).
+        """
+        if not self.overlay.verifier_path or not self.overlay.verifier_path.is_file():
+            return True, ""
+        if self.repair_cycles >= self.max_verifier_repairs:
+            return True, f"[harness] verifier repair cap ({self.max_verifier_repairs}) reached"
+
+        # Stage candidate reply, task prompt, and verifier inside session_dir (/freehand inside bwrap).
+        (sandbox.session_dir / "candidate_answer.txt").write_text(candidate_answer, encoding="utf-8")
+        (sandbox.session_dir / "task.txt").write_text(task, encoding="utf-8")
+        staged = sandbox.session_dir / "verifier.py"
+        staged.write_text(self.overlay.verifier_path.read_text(encoding="utf-8"), encoding="utf-8")
+        cmd = "python3 /freehand/verifier.py" if sandbox.use_bwrap else f"python3 {staged}"
+        res: ExecResult = sandbox.run_bash(cmd, timeout_s=60, turn=turn)
+        if res.exit_code == 0 and not res.timed_out:
+            return True, "verifier_pass"
+
+        self.repair_cycles += 1
+        detail = (res.stderr or res.stdout or f"exit {res.exit_code}").strip()
+        # Keep shortest decisive lines so verifier feedback stays lean.
+        lines = [ln for ln in detail.splitlines() if ln.strip()]
+        snippet = "\n".join(lines[-8:])[:600]
+        feedback = (
+            f"[harness] verifier_failed (exit {res.exit_code}, repair {self.repair_cycles}/{self.max_verifier_repairs}):\n"
+            f"{snippet}\nFix the failure and re-verify before replying."
+        )
+        return False, feedback

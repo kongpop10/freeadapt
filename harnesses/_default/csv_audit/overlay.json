@@ -1,0 +1,8 @@
+{
+  "name": "csv_audit",
+  "description": "Routine regional CSV latency and error-rate anomaly audit producing /workspace/report.json.",
+  "keywords": ["csv", "audit", "anomaly", "metrics", "report.json", "latency_ms", "error_rate"],
+  "tools": [
+    "audit_csv.py <csv_path> [out_json]: compute region medians and anomaly flags into report.json"
+  ]
+}

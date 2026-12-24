@@ -1,0 +1,2 @@
+- Before replying, verify every strict output constraint (line count, word counts, uniqueness, starting letters, sorted order, JSON keys, checksums, lengths) with one `python3 -c` call via `bash`.
+- Reply with only the exact verified output requested; no intro, bullets, or extra commentary.

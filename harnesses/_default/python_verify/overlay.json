@@ -1,0 +1,8 @@
+{
+  "name": "python_verify",
+  "description": "Python coding, scripting, math calculation, or bug-fixing task requiring executable pytest/python verification in /workspace.",
+  "keywords": ["python", "pytest", "script", "unittest", "function", "bug", "ode", "calculate"],
+  "tools": [
+    "quick_check.sh [dir]: run python syntax check and pytest on /workspace"
+  ]
+}

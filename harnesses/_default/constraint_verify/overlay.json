@@ -1,0 +1,14 @@
+{
+  "name": "constraint_verify",
+  "description": "Multi-constraint structured generation (exact counts of lines/words/unique words/starting letters across multiple lines, or JSON objects with exact keys and computed checksums/hashes/sums). Do NOT choose for simple factual trivia questions asking for a single number or port/status code.",
+  "keywords": [
+    "exact keys",
+    "non-empty lines",
+    "word count",
+    "unique",
+    "checksum",
+    "start with",
+    "sorted list",
+    "json object"
+  ]
+}

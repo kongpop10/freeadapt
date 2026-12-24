@@ -1,0 +1,2 @@
+- Math/compute: never calculate by hand; run one `python3 -c` call immediately and reply with the final value only.
+- Workspace Python edits: run `head -n 200 /workspace/*.py` first, then patch and run `quick_check.sh`, then reply in 1-2 sentences.

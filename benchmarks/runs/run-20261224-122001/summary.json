@@ -1,0 +1,64 @@
+{
+  "engine": "ignis",
+  "model": "daisyrose-heretic-v2-27b-ignis-16g",
+  "max_ctx": 262144,
+  "effort": "low",
+  "arm_stats": {
+    "base:raw": {
+      "passed": 9,
+      "total": 12,
+      "pass_rate_pct": 75.0,
+      "median_s": 127.59,
+      "total_s": 1796.8,
+      "total_prompt_tokens": 204625,
+      "total_cached_tokens": 0,
+      "total_completion_tokens": 160091,
+      "mean_later_kv_hit_pct": 0.0,
+      "errors": 0,
+      "peak_gpu_temp_c": 84
+    },
+    "freeadapt:open": {
+      "passed": 10,
+      "total": 12,
+      "pass_rate_pct": 83.3,
+      "median_s": 15.41,
+      "total_s": 248.4,
+      "total_prompt_tokens": 118259,
+      "total_cached_tokens": 84444,
+      "total_completion_tokens": 19673,
+      "mean_later_kv_hit_pct": 65.4,
+      "errors": 0,
+      "peak_gpu_temp_c": 83
+    },
+    "freeadapt:auto": {
+      "passed": 12,
+      "total": 12,
+      "pass_rate_pct": 100.0,
+      "median_s": 12.84,
+      "total_s": 183.3,
+      "total_prompt_tokens": 66500,
+      "total_cached_tokens": 43230,
+      "total_completion_tokens": 15593,
+      "mean_later_kv_hit_pct": 64.9,
+      "errors": 0,
+      "peak_gpu_temp_c": 83
+    }
+  },
+  "paired": {
+    "freeadapt:auto_vs_base:raw": {
+      "wins": 3,
+      "losses": 0,
+      "mcnemar_p": 0.25
+    },
+    "freeadapt:open_vs_base:raw": {
+      "wins": 1,
+      "losses": 0,
+      "mcnemar_p": 1.0
+    },
+    "freeadapt:auto_vs_freeadapt:open": {
+      "wins": 2,
+      "losses": 0,
+      "mcnemar_p": 0.5
+    }
+  }
+}

@@ -1,0 +1,761 @@
+"""Fast offline unit tests for FreeAdapt Step 1 + Step 2 (Ignis & Basalt contracts)."""
+
+from __future__ import annotations
+
+import json
+import struct
+import zlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from freeadapt.ctx import (
+    ContextGuardError,
+    ContextManager,
+    check_prefix_guard,
+    enforce_overflow_net,
+    validate_messages,
+)
+from freeadapt.engine import (
+    ChatTurnResult,
+    EngineCapabilities,
+    KvRoomError,
+    ReasoningNormalizer,
+    sanitize_chat_payload,
+)
+from freeadapt.overlays import HookEngine, IngressRouter, Overlay, discover_overlays
+from freeadapt.runner import FreeAdaptRunner, RunConfig
+from freeadapt.sandbox import BwrapBashSandbox
+
+
+def _make_png(path: Path, rgb: tuple[int, int, int] = (255, 0, 0), size: int = 32) -> Path:
+    """Create a valid minimal RGB PNG using stdlib only."""
+    r, g, b = rgb
+    raw = b"".join(b"\x00" + bytes([r, g, b]) * size for _ in range(size))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+    return path
+
+
+def test_sanitize_ignis_strips_400_triggers() -> None:
+    caps = EngineCapabilities(
+        kind="ignis",
+        base_url="http://127.0.0.1:8080",
+        model_id="daisyrose-heretic-v2-27b-ignis-16g",
+        max_ctx=262_144,
+        decode_lanes=2,
+        supports_systemone=True,
+    )
+    req = sanitize_chat_payload(
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 0,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}},
+            "enable_thinking": False,
+            "reasoning_effort": "low",
+            "return_progress": True,
+            "reasoning_budget_tokens": 2048,
+            "current_date": "2026-12-24",
+        },
+        caps,
+        lane_class="interactive",
+    )
+    assert req["stream"] is True
+    assert req["stream_options"] == {"include_usage": True}
+    assert "max_tokens" not in req
+    assert "response_format" not in req
+    assert "reasoning_effort" not in req
+    assert "return_progress" not in req
+    assert "reasoning_budget_tokens" not in req
+    assert "current_date" not in req
+    assert req["class"] == "interactive"
+
+
+def test_sanitize_basalt_pins_effort_and_omits_max_tokens() -> None:
+    caps = EngineCapabilities(
+        kind="basalt",
+        base_url="http://127.0.0.1:8080",
+        model_id="muse-glimmer-1.5-30b-unbound",
+        max_ctx=131_072,
+        supports_vision=True,
+        supports_tokenize=True,
+        supports_response_format=True,
+        supports_reasoning_effort=True,
+        supports_return_progress=True,
+        preserves_reasoning_in_template=True,
+    )
+    req = sanitize_chat_payload(
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": -1,
+            "class": "interactive",
+            "preserve_thinking": True,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {}}},
+        },
+        caps,
+        pinned_effort="medium",
+        pinned_date="2026-12-24",
+    )
+    assert "max_tokens" not in req
+    assert "class" not in req
+    assert "preserve_thinking" not in req
+    assert "current_date" not in req
+    assert req["reasoning_effort"] == "medium"
+    assert req["return_progress"] is True
+    assert req["response_format"]["type"] == "json_schema"
+
+
+def test_reasoning_normalizer_handles_split_think_tags() -> None:
+    norm = ReasoningNormalizer()
+    r1, c1 = norm.feed({"content": "Hello <thi"})
+    r2, c2 = norm.feed({"content": "nk>step 1</th"})
+    r3, c3 = norm.feed({"content": "ink> world"}, finish_reason="stop")
+    assert (c1 + c2 + c3) == "Hello  world"
+    assert (r1 + r2 + r3) == "step 1"
+
+
+def test_validate_messages_enforces_positional_tool_pairing() -> None:
+    good = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "u"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls"}'}},
+                {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": '{"command":"pwd"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "ok1"},
+        {"role": "tool", "tool_call_id": "c2", "name": "bash", "content": "ok2"},
+    ]
+    assert validate_messages(good) == []
+
+    # Missing second tool response breaks MuseGlimmer positional matching.
+    bad_missing = good[:-1] + [{"role": "user", "content": "next"}]
+    assert validate_messages(bad_missing)
+
+    # Orphaned tool message fails.
+    bad_orphan = [good[0], good[1], good[3]]
+    assert validate_messages(bad_orphan)
+
+
+def test_prefix_break_even_guard_blocks_mid_prefix_thrash_at_200k() -> None:
+    big_doc = "A" * 760_000  # ~190,000 est tokens
+    tail_msg = {"role": "user", "content": "B" * 40_000}  # ~10,000 est tokens
+    old_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": big_doc},
+        {"role": "assistant", "content": "noted"},
+        tail_msg,
+    ]
+    # Mid-prefix thrash: mutate early doc while leaving ~170K tokens -> BLOCKED.
+    thrash_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "X" + big_doc[1:680_000]},
+        {"role": "assistant", "content": "noted"},
+        tail_msg,
+    ]
+    rep_block = check_prefix_guard(old_msgs, thrash_msgs, prefill_tok_s=700.0)
+    assert not rep_block.allowed
+    assert "mid-prefix thrash blocked" in rep_block.reason
+
+    # Tail-only trim (>=85% prefix preserved) -> ALLOWED.
+    tail_trim = old_msgs[:-1] + [{"role": "user", "content": "short tail"}]
+    rep_tail = check_prefix_guard(old_msgs, tail_trim, prefill_tok_s=700.0)
+    assert rep_tail.allowed
+    assert rep_tail.reason == "tail_trim_ok"
+
+    # Full phase reset (<=32K) -> ALLOWED.
+    reset_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "[harness checkpoint]\nsummary of 200K corpus"},
+    ]
+    rep_reset = check_prefix_guard(old_msgs, reset_msgs, prefill_tok_s=700.0)
+    assert rep_reset.allowed
+    assert rep_reset.reason == "phase_reset_ok"
+
+
+def test_overflow_net_masks_old_outputs_and_prunes_thinking() -> None:
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": [{"type": "text", "text": "pic"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "R" * 40_000,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"cat"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "O" * 80_000},
+        {"role": "assistant", "content": "mid", "reasoning_content": "keep1"},
+        {"role": "assistant", "content": "recent", "reasoning_content": "keep2"},
+    ]
+    # With max_ctx=32768, 88% threshold triggers immediately.
+    new_msgs, actions = enforce_overflow_net(msgs, max_ctx=32_768, threshold=0.88)
+    assert actions
+    assert any("dropped 1 image" in a for a in actions)
+    assert any("pruned" in a for a in actions)
+    assert "reasoning_content" not in new_msgs[2]
+    assert new_msgs[-1]["reasoning_content"] == "keep2"
+
+
+def test_bwrap_sandbox_ctx_cli_and_isolation(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    sess = tmp_path / "sess"
+    sb = BwrapBashSandbox(ws, sess, allow_network=False, default_timeout_s=10, use_bwrap=True)
+    cm = ContextManager(sess)
+    cm.save([{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}])
+    cm.write_meta({"max_ctx": 32_768, "prompt_tokens": 50, "prefill_tok_s": 800.0, "supports_vision": True})
+
+    # Verify `ctx status` and `ctx validate` run cleanly inside bwrap with zero venv!
+    r1 = sb.run_bash("ctx status && ctx validate", turn=1)
+    assert r1.exit_code == 0, r1.combined
+    assert "OK (2 messages" in r1.stdout
+
+    # Verify image staging inside bwrap works and respects supports_vision.
+    _make_png(ws / "red.png")
+    r_img = sb.run_bash("ctx attach-image /workspace/red.png --caption 'red square'", turn=2)
+    assert r_img.exit_code == 0, r_img.combined
+    staged = cm.pop_staged_images()
+    assert len(staged) == 1 and staged[0]["data_url"].startswith("data:image/png;base64,")
+
+    # Verify timeout_s enforcement kills runaway sleep cleanly.
+    r_to = sb.run_bash("sleep 10", timeout_s=1, turn=3)
+    assert r_to.timed_out and r_to.exit_code == 124
+
+    # Verify network isolation (--unshare-all drops external network access).
+    r_net = sb.run_bash(
+        "python3 -c \"import socket; s=socket.create_connection(('1.1.1.1', 80), timeout=2)\"",
+        timeout_s=5,
+        turn=4,
+    )
+    assert r_net.exit_code != 0
+
+
+def test_overlay_precedence_hooks_and_verifier_repair(tmp_path: Path) -> None:
+    hdir = tmp_path / "harnesses"
+    (hdir / "_default" / "demo").mkdir(parents=True)
+    (hdir / "_default" / "demo" / "overlay.md").write_text("default rule", encoding="utf-8")
+    (hdir / "my-model" / "demo").mkdir(parents=True)
+    (hdir / "my-model" / "demo" / "overlay.md").write_text("model specific rule", encoding="utf-8")
+
+    overlays = discover_overlays(hdir, "my-model")
+    assert overlays["demo"].overlay_text == "model specific rule"
+
+    # Anti-loop hook fires on 3rd identical (command, exit_code).
+    hooks = HookEngine(overlays["demo"], loop_repeat_threshold=3, max_verifier_repairs=2)
+    assert hooks.check_post_command("pytest -q", 1) is None
+    assert hooks.check_post_command("pytest  -q", 1) is None
+    sig = hooks.check_post_command("pytest -q", 1)
+    assert sig and "loop_detected" in sig
+
+
+def test_rule_router_uses_word_boundaries() -> None:
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    overlays = discover_overlays(DEFAULT_HARNESSES_DIR, "muse-glimmer-1.5-30b-unbound")
+    ov_http, _ = IngressRouter._rule_route("What is the HTTP status code for 'Too Many Requests'?", overlays)
+    assert ov_http.name == "open"
+    ov_ode, _ = IngressRouter._rule_route("Solve the 2nd-order ODE y'' + 0.8y' + 25y = 0.", overlays)
+    assert ov_ode.name == "python_verify"
+    ov_csv, _ = IngressRouter._rule_route("Write /workspace/report.json from metrics.csv", overlays)
+    assert ov_csv.name == "csv_audit"
+
+
+def test_runner_kv_room_recovery_and_corrupt_transcript_rollback(tmp_path: Path) -> None:
+    """Fake Basalt client verifying KvRoomError emergency compaction + corrupt edit rollback + verifier gate."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "test_ok.py").write_text(
+        "import unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n"
+        "  def test_flag(self): self.assertEqual(Path('flag.txt').read_text().strip(), 'PASS')\n",
+        encoding="utf-8",
+    )
+
+    class FakeBasaltClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.saw_kv_retry = False
+            self.caps = EngineCapabilities(
+                kind="basalt",
+                base_url="http://mock",
+                model_id="muse-glimmer-1.5-30b-unbound",
+                max_ctx=131_072,
+                supports_vision=True,
+                supports_tokenize=True,
+                supports_response_format=True,
+                supports_reasoning_effort=True,
+                supports_return_progress=True,
+                preserves_reasoning_in_template=True,
+            )
+
+        def discover(self, *, force: bool = False) -> EngineCapabilities:
+            return self.caps
+
+        def close(self) -> None:
+            pass
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            self.calls += 1
+            # Turn 1: model corrupts transcript.json directly via bash -> must be reverted!
+            if self.calls == 1:
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "echo '{broken' > /freehand/transcript.json"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=200,
+                    completion_tokens=20,
+                    cached_tokens=0,
+                    ttft_s=0.1,
+                    total_s=0.2,
+                    decode_tok_s=100.0,
+                )
+            # Turn 2: simulate Basalt KV room error once, then succeed on emergency compaction retry!
+            if self.calls == 2:
+                raise KvRoomError("context_kv_room: KV pool has no room")
+            if self.calls == 3:
+                self.saw_kv_retry = True
+                # Verify rollback notice was delivered in tool output.
+                tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
+                assert any("transcript.json edit reverted" in str(m.get("content")) for m in tool_msgs)
+                # Try stopping prematurely before flag.txt exists -> verifier must block stop!
+                return ChatTurnResult(
+                    content="Done early",
+                    prompt_tokens=250,
+                    completion_tokens=10,
+                    cached_tokens=200,
+                    ttft_s=0.05,
+                    total_s=0.1,
+                )
+            if self.calls == 4:
+                # Verifier feedback should now be the latest user message.
+                assert "verifier_failed" in str(payload["messages"][-1]["content"])
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc2",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "echo PASS > /workspace/flag.txt"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=300,
+                    completion_tokens=15,
+                    cached_tokens=250,
+                    ttft_s=0.05,
+                    total_s=0.1,
+                )
+            return ChatTurnResult(
+                content="Fixed and verified PASS.",
+                prompt_tokens=340,
+                completion_tokens=10,
+                cached_tokens=300,
+                ttft_s=0.05,
+                total_s=0.1,
+            )
+
+    fake = FakeBasaltClient()
+    cfg = RunConfig(
+        workspace_dir=ws,
+        session_dir=tmp_path / "sess",
+        forced_overlay="python_verify",
+        max_turns=8,
+        use_bwrap=True,
+    )
+    res = FreeAdaptRunner(cfg, client=fake).run("Create flag.txt with PASS and verify.")  # type: ignore[arg-type]
+    assert fake.saw_kv_retry is True
+    assert res.verifier_repairs == 1
+    assert res.final_answer == "Fixed and verified PASS."
+    assert (ws / "flag.txt").read_text().strip() == "PASS"
+    assert res.trajectory_path.is_file()
+
+
+def test_sandbox_sequential_logs_never_clobber(tmp_path: Path) -> None:
+    sb = BwrapBashSandbox(tmp_path / "ws", tmp_path / "sess", use_bwrap=True)
+    r1 = sb.run_bash("echo first", turn=1)
+    r2 = sb.run_bash("echo second", turn=1)
+    assert r1.full_log_path != r2.full_log_path
+    logs = sorted((tmp_path / "sess" / "outputs").glob("turn_001_call_*.log"))
+    assert len(logs) == 2
+    assert "first" in logs[0].read_text(encoding="utf-8")
+    assert "second" in logs[1].read_text(encoding="utf-8")
+
+
+def test_basalt_json_schema_router_and_fallback(tmp_path: Path) -> None:
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    class FakeStructuredClient:
+        def __init__(self, result: tuple[str | None, float, str]) -> None:
+            self._result = result
+            self.caps = EngineCapabilities(
+                kind="basalt",
+                base_url="http://mock",
+                model_id="muse-glimmer-1.5-30b-unbound",
+                supports_systemone=False,
+                supports_response_format=True,
+                supports_reasoning_effort=True,
+            )
+
+        def discover(self, *, force: bool = False) -> EngineCapabilities:
+            return self.caps
+
+        def structured_choice(self, *_: Any, **__: Any) -> tuple[str | None, float, str]:
+            return self._result
+
+    router = IngressRouter(DEFAULT_HARNESSES_DIR)
+    ov, reason = router.route("Audit regional CSV anomalies", FakeStructuredClient(("csv_audit", 1.0, "ok")))  # type: ignore[arg-type]
+    assert ov.name == "csv_audit"
+    assert reason == "json_schema:csv_audit"
+
+    # Error falls back cleanly to word-boundary rule router.
+    ov_fb, reason_fb = router.route(
+        "What is the HTTP status code for Too Many Requests?",
+        FakeStructuredClient((None, 0.0, "error:timeout")),  # type: ignore[arg-type]
+    )
+    assert ov_fb.name == "open"
+    assert "json_schema_fallback" in reason_fb
+
+
+def test_response_aware_verifier_ignis_reasoning_omission_synthesis_and_resume(tmp_path: Path) -> None:
+    """Verify v1.1 upgrades end-to-end: response verifier, Ignis CoT omission, max_turns synthesis, and --resume."""
+    hdir = tmp_path / "harnesses"
+    ov_dir = hdir / "_default" / "exact_words"
+    ov_dir.mkdir(parents=True)
+    (ov_dir / "overlay.json").write_text(
+        json.dumps({"name": "exact_words", "description": "exact word count", "keywords": ["exact"]}),
+        encoding="utf-8",
+    )
+    (ov_dir / "verifier.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "ans = Path('/freehand/candidate_answer.txt').read_text(encoding='utf-8').strip()\n"
+        "task = Path('/freehand/task.txt').read_text(encoding='utf-8').strip()\n"
+        "assert 'three words' in task.lower()\n"
+        "if len(ans.split()) != 3:\n"
+        "    print(f'expected 3 words, got {len(ans.split())}', file=sys.stderr)\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+
+    class FakeIgnisClient:
+        def __init__(self) -> None:
+            self.seen_payloads: list[dict[str, Any]] = []
+            self.seen_sessions: list[str] = []
+            self.caps = EngineCapabilities(
+                kind="ignis",
+                base_url="http://mock",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                max_ctx=262_144,
+                supports_systemone=False,
+                preserves_reasoning_in_template=False,
+            )
+
+        def discover(self, *, force: bool = False) -> EngineCapabilities:
+            return self.caps
+
+        def close(self) -> None:
+            pass
+
+        def stream_chat(self, payload: dict[str, Any], *, session_id: str, **_: Any) -> ChatTurnResult:
+            self.seen_payloads.append(json.loads(json.dumps(payload)))
+            self.seen_sessions.append(session_id)
+            n = len(self.seen_payloads)
+            if n == 1:
+                # Emit heavy reasoning + bash call; next turn must NOT echo reasoning_content back to Ignis.
+                return ChatTurnResult(
+                    reasoning_content="huge private chain of thought",
+                    tool_calls=[
+                        {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo hi"}'}}
+                    ],
+                    prompt_tokens=100,
+                    completion_tokens=80,
+                )
+            if n == 2:
+                # Confirm reasoning_content was omitted from history sent to Ignis.
+                for m in payload["messages"]:
+                    assert "reasoning_content" not in m
+                # Candidate reply fails response-aware verifier (4 words instead of 3).
+                return ChatTurnResult(
+                    content="One two three four",
+                    reasoning_content="second thought",
+                    prompt_tokens=140,
+                    completion_tokens=20,
+                    cached_tokens=100,
+                )
+            if n == 3:
+                assert "expected 3 words, got 4" in str(payload["messages"][-1]["content"])
+                return ChatTurnResult(
+                    content="Sun shines bright",
+                    prompt_tokens=180,
+                    completion_tokens=10,
+                    cached_tokens=140,
+                )
+            # Resumed run: force max_turns=1 with a tool call, then expect synthesis turn with tool_choice="none".
+            if n == 4:
+                return ChatTurnResult(
+                    tool_calls=[
+                        {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo 42"}'}}
+                    ],
+                    prompt_tokens=210,
+                    completion_tokens=15,
+                    cached_tokens=180,
+                )
+            assert payload["tool_choice"] == "none"
+            assert "max_turns reached" in str(payload["messages"][-1]["content"])
+            return ChatTurnResult(
+                content="Final answer: 42",
+                prompt_tokens=240,
+                completion_tokens=10,
+                cached_tokens=210,
+            )
+
+    ws = tmp_path / "ws"
+    sess = tmp_path / "sess"
+    fake = FakeIgnisClient()
+    res1 = FreeAdaptRunner(
+        RunConfig(
+            workspace_dir=ws,
+            session_dir=sess,
+            harnesses_dir=hdir,
+            forced_overlay="exact_words",
+            max_turns=6,
+            use_bwrap=True,
+        ),
+        client=fake,  # type: ignore[arg-type]
+    ).run("Reply with exactly three words.")
+
+    assert res1.verifier_repairs == 1
+    assert res1.final_answer == "Sun shines bright"
+    traj = json.loads(res1.trajectory_path.read_text(encoding="utf-8"))
+    assert traj["keep_reasoning_in_history"] is False
+    assert traj["reasoning_by_turn"]["1"] == "huge private chain of thought"
+    assert all("reasoning_content" not in m for m in traj["messages"])
+
+    # Now resume the exact same session with max_turns=1 to verify session_id reuse + synthesis turn.
+    res2 = FreeAdaptRunner(
+        RunConfig(
+            workspace_dir=ws,
+            resume_session_dir=sess,
+            harnesses_dir=hdir,
+            max_turns=1,
+            use_bwrap=True,
+        ),
+        client=fake,  # type: ignore[arg-type]
+    ).run("Now echo 42 and report it.")
+
+    assert res2.route_reason == "resumed:exact_words"
+    assert res2.final_answer == "Final answer: 42"
+    assert len(set(fake.seen_sessions)) == 1  # Same session_id preserved across resume!
+
+
+def test_gepa_pareto_pool_and_per_task_coverage(tmp_path: Path) -> None:
+    from freeadapt.optimize import Candidate, ParetoPool, TaskEvalResult
+
+    def mk(cid: str, t1_pass: bool, t1_s: float, t2_pass: bool, t2_s: float, chars: int) -> Candidate:
+        return Candidate(
+            cand_id=cid,
+            parent_id=None,
+            mode="refine",
+            diagnosis="",
+            overlay_dir=tmp_path / cid,
+            overlay_chars=chars,
+            val_results=[
+                TaskEvalResult("t1", t1_pass, "ok", t1_s, 2, 1000, 100, 0, ""),
+                TaskEvalResult("t2", t2_pass, "ok", t2_s, 2, 1000, 100, 0, ""),
+            ],
+        )
+
+    pool = ParetoPool()
+    # c1 is slow but passes both; c2 is dominated by c1; c3 is fastest on t1 only (kept by per-task coverage!).
+    pool.add(mk("c1", True, 10.0, True, 10.0, 200))
+    pool.add(mk("c2", True, 20.0, False, 20.0, 400))
+    pool.add(mk("c3", True, 2.0, False, 15.0, 100))
+
+    ids = {c.cand_id for c in pool.frontier}
+    assert "c1" in ids
+    assert "c3" in ids
+    assert "c2" not in ids
+    assert pool.best().cand_id == "c1"
+
+
+def test_gepa_optimizer_refine_subtract_rejects_bad_ast_and_promotes(tmp_path: Path) -> None:
+    from freeadapt.optimize import EvalTask, GEPAOptimizer
+
+    hdir = tmp_path / "harnesses"
+    seed_dir = hdir / "_default" / "demo_cluster"
+    seed_dir.mkdir(parents=True)
+    (seed_dir / "overlay.json").write_text(
+        json.dumps({"name": "demo_cluster", "description": "demo", "keywords": ["demo"]}),
+        encoding="utf-8",
+    )
+    (seed_dir / "overlay.md").write_text("Verbose initial rule " * 20, encoding="utf-8")
+
+    # Fake model only emits "EXACT_OK" when overlay.md contains "USE_EXACT_OK".
+    class FakeOptClient:
+        def __init__(self) -> None:
+            self.caps = EngineCapabilities(
+                kind="basalt",
+                base_url="http://mock",
+                model_id="muse-glimmer-1.5-30b-unbound",
+                max_ctx=262_144,
+                supports_response_format=True,
+                supports_reasoning_effort=True,
+                preserves_reasoning_in_template=True,
+            )
+
+        def discover(self, *, force: bool = False) -> EngineCapabilities:
+            return self.caps
+
+        def close(self) -> None:
+            pass
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            sys_txt = str(payload["messages"][0].get("content") or "")
+            if "USE_EXACT_OK" in sys_txt:
+                return ChatTurnResult(content="EXACT_OK", prompt_tokens=120, completion_tokens=10)
+            return ChatTurnResult(content="WRONG", prompt_tokens=200, completion_tokens=20)
+
+    class FakeReflector:
+        def __init__(self) -> None:
+            self.modes: list[str] = []
+            self.step = 0
+
+        def propose_mutation(self, *, cluster: str, parent: Any, mode: str) -> dict[str, Any]:
+            self.modes.append(mode)
+            self.step += 1
+            if self.step == 1:
+                # Bad Python syntax in verifier_py -> must be rejected cleanly!
+                return {"diagnosis": "bad syntax", "overlay_md": "USE_EXACT_OK", "verifier_py": "def broken(:"}
+            if self.step == 2:
+                # Valid refine mutation that fixes the failure!
+                return {
+                    "diagnosis": "add exact tag",
+                    "overlay_md": "Always output USE_EXACT_OK rule: reply EXACT_OK.\n" + ("extra padding " * 10),
+                    "verifier_py": "import sys\nsys.exit(0)\n",
+                }
+            # Step 3 should automatically trigger Subtract-Before-Add mode because train==100%!
+            return {
+                "diagnosis": "prune redundant padding",
+                "overlay_md": "USE_EXACT_OK: reply EXACT_OK.",
+                "verifier_py": None,
+            }
+
+    task = EvalTask(
+        task_id="demo_1",
+        prompt="Run demo task",
+        setup=lambda _ws: {},
+        verify=lambda _ws, ans, _m: (ans.strip() == "EXACT_OK", ans.strip()),
+    )
+    reflector = FakeReflector()
+    opt = GEPAOptimizer(
+        cluster="demo_cluster",
+        train_tasks=[task],
+        val_tasks=[task],
+        harnesses_dir=hdir,
+        use_bwrap=True,
+        client=FakeOptClient(),  # type: ignore[arg-type]
+        reflector=reflector,  # type: ignore[arg-type]
+        work_dir=tmp_path / "gepa_work",
+    )
+    report = opt.optimize(generations=3, promote=True)
+    assert report["improved"] is True
+    assert report["winner_id"] == "cand_03"
+    assert reflector.modes == ["refine", "refine", "subtract"]
+    promoted = Path(report["promoted_path"])
+    assert promoted == hdir / "muse-glimmer-1.5-30b-unbound" / "demo_cluster"
+    assert (promoted / "overlay.md").read_text(encoding="utf-8").strip() == "USE_EXACT_OK: reply EXACT_OK."
+    assert (tmp_path / "gepa_work" / "optimization_report.json").is_file()
+
+
+def test_benchmark_30_task_suite_builds_cleanly(tmp_path: Path) -> None:
+    from benchmarks.eval_freeadapt import build_tasks
+
+    t12 = build_tasks(include_65k=True, suite="12")
+    t30 = build_tasks(include_65k=True, suite="30")
+    assert len(t12) == 12
+    assert len(t30) == 30
+    assert len({t.task_id for t in t30}) == 30
+    for t in t30:
+        ws = tmp_path / t.task_id
+        ws.mkdir()
+        meta = t.setup(ws)
+        if t.raw_prompt_builder:
+            msgs = t.raw_prompt_builder(ws, meta)
+            assert isinstance(msgs, list) and msgs
+
+
+def test_constraint_verify_overlay_routing_and_verifier() -> None:
+    import importlib.util
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    overlays = discover_overlays(DEFAULT_HARNESSES_DIR, "daisyrose-heretic-v2-27b-ignis-16g")
+    assert "constraint_verify" in overlays
+
+    # Routing precision: captures strict formatting tasks without stealing unrelated ones.
+    ov_lines, _ = IngressRouter._rule_route(
+        "Output ONLY 5 non-empty lines: Line 1 has 4 words, every single word must be unique.",
+        overlays,
+    )
+    assert ov_lines.name == "constraint_verify"
+    ov_json, _ = IngressRouter._rule_route(
+        "Return ONLY a JSON object with exact keys `items` and `checksum`.",
+        overlays,
+    )
+    assert ov_json.name == "constraint_verify"
+    for prompt, expected in (
+        ("What is the HTTP status code for 'Too Many Requests'?", "open"),
+        ("What default TCP port number is assigned to HTTPS?", "open"),
+        ("Fix the bug in /workspace/ledger.py so Python unittest passes.", "python_verify"),
+        ("Perform the standard regional CSV latency anomaly audit into /workspace/report.json.", "csv_audit"),
+    ):
+        got, _ = IngressRouter._rule_route(prompt, overlays)
+        assert got.name == expected, f"{prompt!r} -> {got.name!r} (expected {expected!r})"
+
+    # Load and test response-aware verifier directly.
+    vpath = DEFAULT_HARNESSES_DIR / "_default" / "constraint_verify" / "verifier.py"
+    spec = importlib.util.spec_from_file_location("cv_verifier", vpath)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    lines_task = (
+        "Output ONLY 5 non-empty lines:\n"
+        "- Line 1 has 4 words, line 2 has 5 words, line 3 has 6 words, line 4 has 7 words, line 5 has 8 words.\n"
+        "- Every line must start with capital letter 'S'.\n"
+        "- Every single word across all 5 lines must be unique (case-insensitive)."
+    )
+    good_lines = (
+        "Sun rises over peaks\n"
+        "Silver clouds drift across sky\n"
+        "Streams wind gently through quiet valleys\n"
+        "Soft breezes stir tall green pine trees\n"
+        "Shadows lengthen slowly while bright stars appear tonight"
+    )
+    assert mod.verify_response(lines_task, good_lines) == []
+    bad_lines = good_lines.replace(
+        "Streams wind gently through quiet valleys",
+        "Streams wind gently through very quiet valleys",
+    )
+    errs = mod.verify_response(lines_task, bad_lines)
+    assert any("line 3 has 7 words, expected 6" in e for e in errs)
+
+    json_task = "Return ONLY a JSON object with exact keys `items` and `checksum`."
+    assert mod.verify_response(json_task, '{"items": [], "checksum": 0}') == []
+    assert mod.verify_response(json_task, '{"items": []}') != []
+    assert mod.verify_response(json_task, "not json") != []
