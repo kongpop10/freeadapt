@@ -42,6 +42,8 @@ class EngineCapabilities:
     supports_reasoning_effort: bool = False
     supports_return_progress: bool = False
     preserves_reasoning_in_template: bool = False
+    supports_wsp_scale: bool = False
+    wsp_default_scale: float | None = None
     raw_health: dict[str, Any] = field(default_factory=dict)
     raw_model: dict[str, Any] = field(default_factory=dict)
 
@@ -268,10 +270,15 @@ def sanitize_chat_payload(
         # Verified live on Ignis v0.11.2: mixing reasoning_effort with enable_thinking=false returns HTTP 400.
         if req.get("enable_thinking") is False:
             req.pop("reasoning_effort", None)
+        if not caps.supports_wsp_scale or req.get("wsp_scale") is None:
+            req.pop("wsp_scale", None)
+        else:
+            req["wsp_scale"] = float(req["wsp_scale"])
         req.setdefault("class", lane_class)
     elif caps.kind == "basalt":
         req.pop("class", None)
         req.pop("current_date", None)
+        req.pop("wsp_scale", None)
         if not caps.supports_reasoning_effort:
             req.pop("reasoning_effort", None)
         elif pinned_effort and "reasoning_effort" not in req and req.get("enable_thinking") is not False:
@@ -387,6 +394,8 @@ class LocalEngineClient:
             model_id = str(chosen.get("id") or "ignis")
             max_ctx = int(chosen.get("max_model_len") or 262_144)
             lanes = max(1, int(chosen.get("decode_lanes") or 1))
+            wsp_raw = chosen.get("wsp_default_scale")
+            wsp_default = float(wsp_raw) if isinstance(wsp_raw, (int, float)) else None
             caps = EngineCapabilities(
                 kind="ignis",
                 base_url=self.base_url,
@@ -400,6 +409,8 @@ class LocalEngineClient:
                 supports_reasoning_effort=False,
                 supports_return_progress=False,
                 preserves_reasoning_in_template=False,
+                supports_wsp_scale=wsp_default is not None,
+                wsp_default_scale=wsp_default,
                 raw_health=health,
                 raw_model=chosen,
             )

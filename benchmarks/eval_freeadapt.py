@@ -992,6 +992,7 @@ def run_benchmark(
     out_dir: Path,
     suite: str = "12",
     max_gpu_temp: int = 76,
+    wsp_scale: float | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     tasks = build_tasks(include_65k=include_65k, suite=suite)
@@ -1069,6 +1070,7 @@ def run_benchmark(
                                 temperature=sample_kw.get("temperature"),
                                 top_p=sample_kw.get("top_p"),
                                 top_k=sample_kw.get("top_k"),
+                                wsp_scale=wsp_scale,
                             )
                             res = FreeAdaptRunner(cfg, client=client).run(task.prompt)
                             answer = res.final_answer
@@ -1194,6 +1196,7 @@ def main() -> int:
     parser.add_argument("--no-65k", action="store_true")
     parser.add_argument("--cooldown", type=float, default=2.0)
     parser.add_argument("--max-gpu-temp", type=int, default=76)
+    parser.add_argument("--wsp-scale", type=float, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1208,6 +1211,7 @@ def main() -> int:
         out_dir=out_dir,
         suite=args.suite,
         max_gpu_temp=args.max_gpu_temp,
+        wsp_scale=args.wsp_scale,
     )
     print("\n=== BENCHMARK SUMMARY ===")
     print(json.dumps(summary, indent=2))

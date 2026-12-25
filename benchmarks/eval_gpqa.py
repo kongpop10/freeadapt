@@ -107,13 +107,21 @@ def mcnemar_exact_p(b: int, c: int) -> float:
     return min(1.0, 2.0 * p)
 
 
-def run_raw_one(client: LocalEngineClient, item: dict[str, Any], *, max_tokens: int | None = None) -> dict[str, Any]:
+def run_raw_one(
+    client: LocalEngineClient,
+    item: dict[str, Any],
+    *,
+    max_tokens: int | None = None,
+    wsp_scale: float | None = None,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     payload: dict[str, Any] = {
         "messages": [{"role": "user", "content": item["prompt"]}],
     }
     if max_tokens is not None and max_tokens > 0:
         payload["max_tokens"] = max_tokens
+    if wsp_scale is not None:
+        payload["wsp_scale"] = wsp_scale
     res = client.stream_chat(payload, session_id=f"gpqa-raw-{item['id']}")
     elapsed = time.perf_counter() - t0
     pred = extract_mcq_choice(res.content)
@@ -139,6 +147,8 @@ def run_freeadapt_one(
     max_reasoning_chars: int,
     deep_mode: bool,
     forced_overlay: str | None = None,
+    wsp_scale: float | None = None,
+    traj_out: Path | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="fa_gpqa_") as td:
         ws = Path(td)
@@ -151,10 +161,14 @@ def run_freeadapt_one(
             cot_breaker=True,
             max_reasoning_chars=max_reasoning_chars,
             deep_mode=deep_mode,
+            wsp_scale=wsp_scale,
         )
         res = FreeAdaptRunner(cfg).run(item["prompt"])
         pred = extract_mcq_choice(res.final_answer)
         traj = json.loads(res.trajectory_path.read_text(encoding="utf-8"))
+        if traj_out is not None:
+            traj_out.parent.mkdir(parents=True, exist_ok=True)
+            traj_out.write_text(json.dumps(traj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         deep_meta = traj.get("deep_meta") or {}
         breaker_hits = [
             tm["cot_breaker_reason"]
@@ -227,11 +241,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--raw-max-tokens", type=int, default=6144, help="Safety cap on raw arm to prevent 262K infinite loops")
     parser.add_argument("--cooldown", type=float, default=2.0)
     parser.add_argument("--max-gpu-temp", type=int, default=76)
+    parser.add_argument("--wsp-scale", type=float, default=None, help="Per-request Ignis WSP scale for FreeAdapt arms")
+    parser.add_argument("--raw-wsp-scale", type=float, default=None, help="Per-request Ignis WSP scale for raw arm")
+    parser.add_argument("--domain", default=None, help="Filter to a single domain (e.g. Chemistry, Physics, Biology)")
+    parser.add_argument("--save-trajs", action="store_true", help="Save per-question trajectories under out-dir/trajs/")
     parser.add_argument("--arms", default="raw,step12", help="Comma-separated arms: raw,step12,step1_only")
     args = parser.parse_args(argv)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     items = load_gpqa_stratified(args.csv, seed=args.seed)[: args.n]
+    if args.domain:
+        dom_low = args.domain.strip().lower()
+        items = [it for it in items if it["domain"].lower() == dom_low]
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
 
     client = LocalEngineClient(args.base_url)
@@ -255,13 +276,20 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     temp = thermal_guard(args.max_gpu_temp, args.cooldown)
                     if arm == "raw":
-                        rec = run_raw_one(client, it, max_tokens=args.raw_max_tokens)
+                        rec = run_raw_one(
+                            client,
+                            it,
+                            max_tokens=args.raw_max_tokens,
+                            wsp_scale=args.raw_wsp_scale,
+                        )
                     elif arm == "step12":
                         rec = run_freeadapt_one(
                             args.base_url,
                             it,
                             max_reasoning_chars=args.max_reasoning_chars,
                             deep_mode=True,
+                            wsp_scale=args.wsp_scale,
+                            traj_out=(args.out_dir / "trajs" / f"{arm}_{it['id']}.json") if args.save_trajs else None,
                         )
                     elif arm == "step1_only":
                         rec = run_freeadapt_one(
@@ -269,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
                             it,
                             max_reasoning_chars=args.max_reasoning_chars,
                             deep_mode=False,
+                            wsp_scale=args.wsp_scale,
+                            traj_out=(args.out_dir / "trajs" / f"{arm}_{it['id']}.json") if args.save_trajs else None,
                         )
                     else:
                         raise ValueError(f"Unknown arm: {arm}")

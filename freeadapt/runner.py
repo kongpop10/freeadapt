@@ -96,6 +96,9 @@ class RunConfig:
     max_reasoning_chars: int = 15_000
     max_tokens: int | None = None
     deep_mode: bool = True
+    wsp_scale: float | None = None
+    deep_wsp_scale: float | None = 0.0
+    tool_wsp_scale: float | None = 0.0
 
 
 @dataclass(slots=True)
@@ -199,6 +202,19 @@ class FreeAdaptRunner:
             if self._owns_client:
                 self.client.close()
 
+    def _resolve_wsp_scale(self, compute_tier: str, override: float | None = None) -> float | None:
+        if override is not None:
+            return override
+        if self.config.wsp_scale is not None:
+            return self.config.wsp_scale
+        if compute_tier == "deep":
+            return self.config.deep_wsp_scale
+        if compute_tier == "tool":
+            return self.config.tool_wsp_scale
+        if compute_tier == "direct":
+            return 0.0
+        return None
+
     def _run_direct_fast(
         self,
         task: str,
@@ -218,6 +234,9 @@ class FreeAdaptRunner:
             "messages": messages,
             "enable_thinking": False,
         }
+        eff_wsp = self._resolve_wsp_scale("direct")
+        if eff_wsp is not None and caps.supports_wsp_scale:
+            payload["wsp_scale"] = eff_wsp
         if self.config.temperature is not None:
             payload["temperature"] = self.config.temperature
         turn_res = self.client.stream_chat(
@@ -306,6 +325,7 @@ class FreeAdaptRunner:
         max_reasoning_chars_override: int | None = None,
         tool_choice_override: str | None = None,
         max_tokens_override: int | None = None,
+        wsp_scale_override: float | None = None,
     ) -> RunResult:
         t_start = time.perf_counter()
         session_dir = session_dir.resolve()
@@ -351,6 +371,7 @@ class FreeAdaptRunner:
             if max_reasoning_chars_override is not None
             else self.config.max_reasoning_chars
         )
+        eff_wsp_scale = self._resolve_wsp_scale(compute_tier, wsp_scale_override)
 
         ctx_mgr.save(messages)
         ctx_mgr.write_meta(
@@ -404,6 +425,11 @@ class FreeAdaptRunner:
                 if self.config.cot_breaker
                 else None
             )
+            turn_max_tok = max_tokens_override
+            if max_tokens_override is not None and max_tokens_override > 0 and turn > 1:
+                remaining_tok = max_tokens_override - total_out
+                turn_max_tok = max(3072, remaining_tok) if remaining_tok > 0 else 3072
+
             turn_res = self._call_model_with_kv_recovery(
                 messages,
                 caps=caps,
@@ -413,7 +439,8 @@ class FreeAdaptRunner:
                 pinned_date=pinned_date,
                 tool_choice=tool_choice_override or "auto",
                 temperature_override=temperature_override,
-                max_tokens_override=max_tokens_override,
+                max_tokens_override=turn_max_tok,
+                wsp_scale_override=eff_wsp_scale,
                 on_progress=_on_progress if self.config.progress_stderr else None,
                 cot_breaker=breaker,
             )
@@ -446,25 +473,32 @@ class FreeAdaptRunner:
             }
             if turn_res.cot_breaker_reason:
                 tm_entry["cot_breaker_reason"] = turn_res.cot_breaker_reason
+            if eff_wsp_scale is not None and caps.supports_wsp_scale:
+                tm_entry["wsp_scale"] = eff_wsp_scale
             turn_metrics.append(tm_entry)
 
-            # If CoT circuit-breaker aborted a runaway <think> before any answer/tool call,
+            # If CoT circuit-breaker or max_tokens length cap stopped a runaway <think> before any answer/tool call,
             # synthesize a clean final reply immediately without extra CoT.
-            if turn_res.cot_breaker_reason and not turn_res.content and not turn_res.tool_calls:
+            if (
+                (turn_res.cot_breaker_reason or turn_res.finish_reason == "length")
+                and not turn_res.content
+                and not turn_res.tool_calls
+            ):
+                stop_tag = turn_res.cot_breaker_reason or "max_tokens_length"
                 if turn_res.reasoning_content:
                     reasoning_by_turn[str(turn)] = turn_res.reasoning_content
                 tail_note = turn_res.reasoning_content[-2000:].strip()
-                conv_match = re.match(r"^answer_converged\(([A-D])\)$", turn_res.cot_breaker_reason)
+                conv_match = re.match(r"^answer_converged\(([A-D])\)$", stop_tag)
                 if conv_match:
                     conv_opt = conv_match.group(1)
                     synth_instr = (
-                        f"[harness] Thinking stopped early ({turn_res.cot_breaker_reason}): your derivation already "
+                        f"[harness] Thinking stopped early ({stop_tag}): your derivation already "
                         f"converged twice on option {conv_opt} before starting a redundant re-check. "
                         "Tools are disabled — output that converged final answer cleanly in the user's exact requested format now."
                     )
                 else:
                     synth_instr = (
-                        f"[harness] Thinking stopped early ({turn_res.cot_breaker_reason}). "
+                        f"[harness] Thinking stopped early ({stop_tag}). "
                         "Tools are disabled for this final reply — do NOT say you will run a command or check. "
                         "Using your scratchpad notes below, output the complete, concise final answer now.\n\n"
                         f"Scratchpad tail:\n{tail_note}"
@@ -639,6 +673,9 @@ class FreeAdaptRunner:
                 pinned_effort=pinned_effort,
                 pinned_date=pinned_date,
                 tool_choice="none",
+                enable_thinking_override=False,
+                max_tokens_override=1024,
+                wsp_scale_override=eff_wsp_scale,
                 on_progress=_on_progress if self.config.progress_stderr else None,
             )
             total_in += synth.prompt_tokens
@@ -746,6 +783,7 @@ class FreeAdaptRunner:
         enable_thinking_override: bool | None = None,
         temperature_override: float | None = None,
         max_tokens_override: int | None = None,
+        wsp_scale_override: float | None = None,
     ) -> ChatTurnResult:
         payload: dict[str, Any] = {
             "messages": messages,
@@ -755,6 +793,8 @@ class FreeAdaptRunner:
         eff_max_tok = max_tokens_override if max_tokens_override is not None else self.config.max_tokens
         if eff_max_tok is not None and eff_max_tok > 0 and caps.kind == "ignis":
             payload["max_tokens"] = eff_max_tok
+        if wsp_scale_override is not None and caps.supports_wsp_scale:
+            payload["wsp_scale"] = wsp_scale_override
         eff_think = enable_thinking_override if enable_thinking_override is not None else self.config.enable_thinking
         if eff_think is not None:
             payload["enable_thinking"] = eff_think
@@ -804,6 +844,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-cot-breaker", action="store_true", help="Disable streaming CoT circuit-breaker")
     parser.add_argument("--max-reasoning-chars", type=int, default=15_000)
     parser.add_argument("--no-deep", action="store_true", help="Disable dual-path/bisociation deep orchestration")
+    parser.add_argument("--wsp-scale", type=float, default=None, help="Per-request Ignis WSP adapter scale override")
+    parser.add_argument("--deep-wsp-scale", type=float, default=0.0, help="Per-request Ignis WSP scale for deep tier (default 0.0)")
+    parser.add_argument("--tool-wsp-scale", type=float, default=0.0, help="Per-request Ignis WSP scale for tool tier (default 0.0)")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--quiet", action="store_true", help="Suppress stderr prefill progress output")
     args = parser.parse_args(argv)
@@ -821,6 +864,9 @@ def main(argv: list[str] | None = None) -> int:
         cot_breaker=not args.no_cot_breaker,
         max_reasoning_chars=args.max_reasoning_chars,
         deep_mode=not args.no_deep,
+        wsp_scale=args.wsp_scale,
+        deep_wsp_scale=args.deep_wsp_scale,
+        tool_wsp_scale=args.tool_wsp_scale,
     )
     res = FreeAdaptRunner(cfg).run(args.task)
     print(res.final_answer)

@@ -1001,3 +1001,91 @@ def test_runner_direct_breaker_science_dual_path_and_ideate(tmp_path: Path) -> N
     assert res_i.final_answer == "Final ranked novel proposal."
     assert len(mc_id.payloads) == 3
     assert mc_id.payloads[1].get("temperature") == 0.95
+
+
+def test_wsp_scale_discovery_sanitize_and_tier_routing(tmp_path: Path) -> None:
+    import httpx
+    from freeadapt.engine import LocalEngineClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "daisyrose-heretic-v2-27b-ignis-16g",
+                            "owned_by": "ignis",
+                            "active": True,
+                            "max_model_len": 262144,
+                            "decode_lanes": 2,
+                            "wsp_default_scale": 2.5,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected path {request.url.path}")
+
+    client = LocalEngineClient("http://test", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    caps = client.discover()
+    assert caps.supports_wsp_scale is True
+    assert caps.wsp_default_scale == 2.5
+
+    # WSP-capable Ignis keeps numeric wsp_scale; Basalt and old Ignis strip it.
+    san_ok = sanitize_chat_payload({"messages": [], "wsp_scale": 0}, caps)
+    assert san_ok["wsp_scale"] == 0.0
+
+    old_ignis = EngineCapabilities(kind="ignis", base_url="http://test", model_id="m", supports_wsp_scale=False)
+    assert "wsp_scale" not in sanitize_chat_payload({"messages": [], "wsp_scale": 0.0}, old_ignis)
+
+    basalt = EngineCapabilities(kind="basalt", base_url="http://test", model_id="m")
+    assert "wsp_scale" not in sanitize_chat_payload({"messages": [], "wsp_scale": 0.0}, basalt)
+
+    # Tier-specific wsp_scale routing through FreeAdaptRunner.
+    runner = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path, deep_wsp_scale=0.0, tool_wsp_scale=2.5), client=client)
+    assert runner._resolve_wsp_scale("deep") == 0.0
+    assert runner._resolve_wsp_scale("tool") == 2.5
+    assert runner._resolve_wsp_scale("direct") == 0.0
+    assert runner._resolve_wsp_scale("deep", override=1.25) == 1.25
+    client.close()
+
+
+def test_chemistry_verify_sandbox_rdkit_and_invariant_audit(tmp_path: Path) -> None:
+    from freeadapt.deep import should_run_invariant_audit
+    from freeadapt.overlays import discover_overlays
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+    from freeadapt.sandbox import BwrapBashSandbox
+
+    overlays = discover_overlays(DEFAULT_HARNESSES_DIR, "daisyrose-heretic-v2-27b-ignis-16g")
+    assert "chemistry_verify" in overlays
+    chem_ov = overlays["chemistry_verify"]
+    assert chem_ov.bin_dir is not None and (chem_ov.bin_dir / "chem_check").is_file()
+
+    # Verify RDKit and chem_check work inside offline bwrap sandbox.
+    sb = BwrapBashSandbox(tmp_path / "ws", tmp_path / "sess", overlay_bin_dir=chem_ov.bin_dir, use_bwrap=True)
+    r_mw = sb.run_bash("chem_check mw 'Fe(OH)3'")
+    assert r_mw.exit_code == 0, r_mw.combined
+    mw_data = json.loads(r_mw.stdout)
+    assert abs(mw_data["mw"] - 106.867) < 0.05
+
+    r_info = sb.run_bash("chem_check info 'CC[C@H](CC(=O)O)CC(=O)OCC(C)C'")
+    assert r_info.exit_code == 0, r_info.combined
+    info_data = json.loads(r_info.stdout)
+    assert info_data["chiral_centers"][0]["cip"] == "R"
+    assert info_data["optically_active_by_mirror_test"] is True
+
+    r_iupac = sb.run_bash("chem_check iupac '(S)-3-ethyl-5-isobutoxy-5-oxopentanoic acid' '4,4a,7,7a-tetrahydro-1H-cyclopenta[c]pyridine'")
+    assert r_iupac.exit_code == 0, r_iupac.combined
+    iupac_data = json.loads(r_iupac.stdout)
+    assert iupac_data[0]["formula"] == "C11H20O4" and iupac_data[0]["chiral_centers"][0]["cip"] == "S"
+    assert iupac_data[1]["formula"] == "C8H11N"
+
+    # Verify invariant audit gate triggers only on zero-tool cap-truncated stops.
+    mcq = "Pick one:\nA) 1\nB) 2\nC) 3\nD) 4"
+    assert should_run_invariant_audit(mcq, "chemistry_verify", 0, 4600, 6144, None)[0] is True
+    assert should_run_invariant_audit(mcq, "chemistry_verify", 1, 4600, 6144, None)[0] is False
+    assert should_run_invariant_audit(mcq, "chemistry_verify", 0, 1800, 6144, None)[0] is False
+    assert should_run_invariant_audit(mcq, "chemistry_verify", 0, 2300, 6144, "answer_converged(A)")[0] is False

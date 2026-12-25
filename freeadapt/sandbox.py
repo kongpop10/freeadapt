@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import site
 import subprocess
 import time
 from dataclasses import dataclass
@@ -91,12 +92,18 @@ class BwrapBashSandbox:
                 cmd.extend(["--ro-bind", ro_path, ro_path])
         if Path("/lib64").exists():
             cmd.extend(["--ro-bind", "/lib64", "/lib64"])
-        for ro_opt in ("/etc/alternatives", "/etc/ssl", "/etc/ca-certificates"):
+        for ro_opt in ("/etc/alternatives", "/etc/ssl", "/etc/ca-certificates", "/etc/java-17-openjdk", "/etc/java-21-openjdk"):
             if Path(ro_opt).exists():
                 cmd.extend(["--ro-bind", ro_opt, ro_opt])
 
         # Mount freeadapt package read-only so `ctx` works inside bwrap via system python3.
         cmd.extend(["--ro-bind", str(PACKAGE_ROOT), "/opt/freeadapt"])
+
+        python_paths = ["/opt/freeadapt"]
+        user_site = site.getusersitepackages()
+        if user_site and Path(user_site).is_dir():
+            cmd.extend(["--ro-bind", user_site, "/opt/py_user_site"])
+            python_paths.append("/opt/py_user_site")
 
         path_entries = ["/freehand/bin"]
         if self.overlay_bin_dir and self.overlay_bin_dir.is_dir():
@@ -120,7 +127,7 @@ class BwrapBashSandbox:
             "--clearenv",
             "--setenv", "PATH", ":".join(path_entries),
             "--setenv", "HOME", "/tmp",
-            "--setenv", "PYTHONPATH", "/opt/freeadapt",
+            "--setenv", "PYTHONPATH", ":".join(python_paths),
             "--setenv", "FREEHAND_SESSION", "/freehand",
             "--setenv", "TRANSCRIPT_PATH", "/freehand/transcript.json",
             "--setenv", "PYTHONDONTWRITEBYTECODE", "1",

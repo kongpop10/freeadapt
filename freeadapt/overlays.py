@@ -13,7 +13,7 @@ from freeadapt.sandbox import BwrapBashSandbox, ExecResult
 
 MAX_OVERLAY_CHARS = 4_800  # ~1,200 tokens hard ceiling per 2607.08938v1 + Freehand balance.
 VALID_COMPUTE_TIERS = ("direct", "tool", "deep")
-DEEP_OVERLAYS = frozenset({"science_verify", "ideate_novel"})
+DEEP_OVERLAYS = frozenset({"science_verify", "chemistry_verify", "ideate_novel"})
 
 TIER_CRITERIA: dict[str, str] = {
     "direct": (

@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Offline chemistry verification helper using RDKit (formula, MW, DBE, CIP R/S, chirality, Cope rewrite)."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+
+ATOMIC_MASS: dict[str, float] = {
+    "H": 1.00794, "He": 4.002602, "Li": 6.941, "Be": 9.012182, "B": 10.811,
+    "C": 12.0107, "N": 14.0067, "O": 15.9994, "F": 18.9984032, "Ne": 20.1797,
+    "Na": 22.989769, "Mg": 24.305, "Al": 26.981539, "Si": 28.0855, "P": 30.973762,
+    "S": 32.065, "Cl": 35.453, "Ar": 39.948, "K": 39.0983, "Ca": 40.078,
+    "Sc": 44.955912, "Ti": 47.867, "V": 50.9415, "Cr": 51.9961, "Mn": 54.938045,
+    "Fe": 55.845, "Co": 58.933195, "Ni": 58.6934, "Cu": 63.546, "Zn": 65.38,
+    "Ga": 69.723, "Ge": 72.64, "As": 74.9216, "Se": 78.96, "Br": 79.904,
+    "Kr": 83.798, "Rb": 85.4678, "Sr": 87.62, "Y": 88.90585, "Zr": 91.224,
+    "Nb": 92.90638, "Mo": 95.96, "Ru": 101.07, "Rh": 102.9055, "Pd": 106.42,
+    "Ag": 107.8682, "Cd": 112.411, "In": 114.818, "Sn": 118.71, "Sb": 121.76,
+    "Te": 127.6, "I": 126.90447, "Xe": 131.293, "Cs": 132.90545, "Ba": 137.327,
+    "La": 138.90547, "Pt": 195.084, "Au": 196.966569, "Hg": 200.59, "Pb": 207.2,
+    "Bi": 208.9804, "U": 238.02891,
+}
+
+
+def parse_formula(formula: str) -> dict[str, int]:
+    tokens = re.findall(r"[A-Z][a-z]?|\d+|[()\[\]]", formula.replace("·", "").replace(" ", ""))
+    stack: list[dict[str, int]] = [{}]
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("(", "["):
+            stack.append({})
+            i += 1
+        elif tok in (")", "]"):
+            grp = stack.pop()
+            mult = 1
+            if i + 1 < len(tokens) and tokens[i + 1].isdigit():
+                mult = int(tokens[i + 1])
+                i += 1
+            for el, cnt in grp.items():
+                stack[-1][el] = stack[-1].get(el, 0) + cnt * mult
+            i += 1
+        elif re.match(r"^[A-Z][a-z]?$", tok):
+            mult = 1
+            if i + 1 < len(tokens) and tokens[i + 1].isdigit():
+                mult = int(tokens[i + 1])
+                i += 1
+            stack[-1][tok] = stack[-1].get(tok, 0) + mult
+            i += 1
+        else:
+            raise ValueError(f"Unexpected token {tok!r} in formula {formula!r}")
+    if len(stack) != 1:
+        raise ValueError(f"Unbalanced parentheses in formula {formula!r}")
+    return stack[0]
+
+
+def cmd_mw(formula: str) -> None:
+    counts = parse_formula(formula)
+    mw = 0.0
+    for el, cnt in counts.items():
+        if el not in ATOMIC_MASS:
+            raise ValueError(f"Unknown element {el!r}")
+        mw += ATOMIC_MASS[el] * cnt
+    print(json.dumps({"formula": formula, "counts": counts, "mw": round(mw, 4)}))
+
+
+def _load_rdkit():
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import Descriptors, rdMolDescriptors
+
+    RDLogger.DisableLog("rdApp.*")
+    return Chem, Descriptors, rdMolDescriptors
+
+
+def _invert_stereo_smiles(Chem, mol) -> str:
+    m2 = Chem.Mol(mol)
+    for atom in m2.GetAtoms():
+        tag = atom.GetChiralTag()
+        if tag == Chem.ChiralType.CHI_TETRAHEDRAL_CW:
+            atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+        elif tag == Chem.ChiralType.CHI_TETRAHEDRAL_CCW:
+            atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+    return Chem.MolToSmiles(m2, isomericSmiles=True, canonical=True)
+
+
+def _mol_summary(Chem, Descriptors, rdMolDescriptors, mol) -> dict:
+    Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
+    canon = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
+    mirror = _invert_stereo_smiles(Chem, mol)
+    formula = rdMolDescriptors.CalcMolFormula(mol)
+    counts = parse_formula(formula)
+    c = counts.get("C", 0)
+    h = counts.get("H", 0)
+    n = counts.get("N", 0)
+    hal = sum(counts.get(x, 0) for x in ("F", "Cl", "Br", "I"))
+    dbe = c - (h + hal) / 2.0 + n / 2.0 + 1.0
+    centers = Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=False)
+    ranks = list(Chem.CanonicalRankAtoms(mol, breakTies=False))
+    chiral_details = []
+    for idx, code in centers:
+        a = mol.GetAtomWithIdx(idx)
+        chiral_details.append({"idx": idx, "sym": a.GetSymbol(), "cip": code, "sym_class": ranks[idx]})
+    has_defined = any(code in ("R", "S") for _, code in centers)
+    return {
+        "canonical_smiles": canon,
+        "formula": formula,
+        "mw": round(Descriptors.MolWt(mol), 4),
+        "dbe": dbe,
+        "rings": rdMolDescriptors.CalcNumRings(mol),
+        "chiral_centers": chiral_details,
+        "optically_active_by_mirror_test": (canon != mirror) if has_defined else None,
+        "sp3_carbons": sum(
+            1 for a in mol.GetAtoms() if a.GetAtomicNum() == 6 and a.GetHybridization() == Chem.HybridizationType.SP3
+        ),
+        "sp2_carbons": sum(
+            1 for a in mol.GetAtoms() if a.GetAtomicNum() == 6 and a.GetHybridization() == Chem.HybridizationType.SP2
+        ),
+    }
+
+
+def cmd_info(smiles: str) -> None:
+    Chem, Descriptors, rdMolDescriptors = _load_rdkit()
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise ValueError(f"Invalid SMILES: {smiles!r}")
+    print(json.dumps(_mol_summary(Chem, Descriptors, rdMolDescriptors, mol), indent=2))
+
+
+def cmd_iupac(names: list[str]) -> None:
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    import py2opsin
+
+    jar = next(Path(py2opsin.__file__).resolve().parent.glob("opsin-*.jar"), None)
+    if jar is None:
+        raise FileNotFoundError("OPSIN jar not found inside py2opsin package")
+
+    Chem, Descriptors, rdMolDescriptors = _load_rdkit()
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=True) as tf:
+        tf.write("\n".join(names) + "\n")
+        tf.flush()
+        proc = subprocess.run(
+            ["java", "-Xmx256m", "-jar", str(jar), "-osmi", tf.name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(f"OPSIN failed (exit {proc.returncode}): {proc.stderr.strip()[:300]}")
+    smis = [ln.strip() for ln in proc.stdout.splitlines()]
+    while len(smis) < len(names):
+        smis.append("")
+    results = []
+    for name, smi in zip(names, smis):
+        if not smi:
+            results.append({"name": name, "error": "OPSIN could not parse name"})
+            continue
+        mol = Chem.MolFromSmiles(smi)
+        if mol is None:
+            results.append({"name": name, "smiles": smi, "error": "RDKit failed to sanitize"})
+            continue
+        entry = {"name": name, **_mol_summary(Chem, Descriptors, rdMolDescriptors, mol)}
+        results.append(entry)
+    print(json.dumps(results, indent=2))
+
+
+def cmd_cope(smiles: str, idxs: list[int]) -> None:
+    if len(idxs) != 6:
+        raise ValueError("cope requires 6 atom indices: a1 a2 a3 a4 a5 a6 (1,5-diene: a1=a2-a3-a4-a5=a6)")
+    Chem, _, rdMolDescriptors = _load_rdkit()
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise ValueError(f"Invalid SMILES: {smiles!r}")
+    a1, a2, a3, a4, a5, a6 = idxs
+    rw = Chem.RWMol(mol)
+    rw.RemoveBond(a3, a4)
+    rw.AddBond(a1, a6, Chem.BondType.SINGLE)
+    for u, v, bt in [
+        (a1, a2, Chem.BondType.SINGLE),
+        (a2, a3, Chem.BondType.DOUBLE),
+        (a4, a5, Chem.BondType.DOUBLE),
+        (a5, a6, Chem.BondType.SINGLE),
+    ]:
+        b = rw.GetBondBetweenAtoms(u, v)
+        if b is None:
+            raise ValueError(f"Missing expected bond ({u}, {v})")
+        b.SetBondType(bt)
+    prod = rw.GetMol()
+    Chem.SanitizeMol(prod)
+    print(
+        json.dumps(
+            {
+                "reactant_formula": rdMolDescriptors.CalcMolFormula(mol),
+                "product_formula": rdMolDescriptors.CalcMolFormula(prod),
+                "product_smiles": Chem.MolToSmiles(prod, isomericSmiles=True, canonical=True),
+                "product_rings": rdMolDescriptors.CalcNumRings(prod),
+            },
+            indent=2,
+        )
+    )
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 3:
+        print(
+            "Usage: chem_check {iupac <NAME>... | info <SMILES> | mw <FORMULA> | cope <SMILES> a1 a2 a3 a4 a5 a6}",
+            file=sys.stderr,
+        )
+        return 2
+    sub = argv[1]
+    if sub == "mw":
+        cmd_mw(argv[2])
+    elif sub == "info":
+        cmd_info(argv[2])
+    elif sub == "iupac":
+        cmd_iupac(argv[2:])
+    elif sub == "cope":
+        cmd_cope(argv[2], [int(x) for x in argv[3:]])
+    else:
+        print(f"Unknown subcommand: {sub}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

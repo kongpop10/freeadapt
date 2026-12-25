@@ -166,6 +166,22 @@ def _read_reasoning_from_traj(res: RunResult) -> tuple[str, str | None]:
     return "\n".join(parts), breaker
 
 
+def should_run_invariant_audit(
+    task: str,
+    overlay_name: str,
+    p1_tool_calls: int,
+    p1_completion_tokens: int,
+    p1_max_tokens: int | None,
+    breaker_reason: str | None,
+) -> tuple[bool, str]:
+    """Detect zero-tool cap-truncated or breaker-stopped MCQ guesses needing 1 executable audit."""
+    if not is_mcq_task(task) or p1_tool_calls > 0:
+        return False, "not_needed"
+    if p1_max_tokens and p1_completion_tokens >= int(0.68 * p1_max_tokens):
+        return True, f"cap_truncated_no_tool(out={p1_completion_tokens},cap={p1_max_tokens})"
+    return False, "not_needed"
+
+
 def run_science_dual_path(
     runner: FreeAdaptRunner,
     task: str,
@@ -194,6 +210,7 @@ def run_science_dual_path(
     sub_results.append(("path1", p1_res))
 
     p1_reasoning, p1_breaker = _read_reasoning_from_traj(p1_res)
+    p1_tool_calls = sum(int(tm.get("tool_calls") or 0) for tm in p1_res.turn_metrics)
     escalate, esc_reason = should_escalate_to_path2(task, p1_res.final_answer, p1_reasoning, p1_breaker)
     mcq = is_mcq_task(task)
     c1 = extract_mcq_choice(p1_res.final_answer) if mcq else None
@@ -207,6 +224,60 @@ def run_science_dual_path(
     }
 
     if not escalate:
+        need_audit, audit_reason = should_run_invariant_audit(
+            task,
+            overlay.name,
+            p1_tool_calls,
+            p1_res.total_completion_tokens,
+            p1_max_tok,
+            p1_breaker,
+        )
+        if need_audit:
+            s1 = extract_concise_summary(p1_res.final_answer, p1_reasoning, max_chars=700)
+            audit_prompt = (
+                f"{task}\n\n"
+                f"[Invariant Verification Audit] Your first pass selected {c1 or 'an option'} without running any "
+                "executable check and hit/neared the thinking cap.\n"
+                f"First-pass summary:\n{s1}\n\n"
+                "Before finalizing, run ONE concise `bash` call with `python3` or `chem_check` "
+                "(rdkit, sympy, numpy, scipy available) to test the top candidate options against an objective invariant: "
+                "mass/charge/proton balance, exact molecular formula & DBE conservation, RDKit CIP (R)/(S) chirality, "
+                "or reaction-graph connectivity. Keep thinking brief (<500 tokens). If the check falsifies "
+                f"{c1 or 'the first choice'}, switch to the verified option; otherwise confirm it. "
+                "End with the exact required format."
+            )
+            audit_dir = session_dir / "verify_audit"
+            audit_res = runner._run_single_loop(
+                audit_prompt,
+                overlay=overlay,
+                route_reason=f"{route_reason}|verify_audit",
+                compute_tier="deep",
+                caps=caps,
+                session_dir=audit_dir,
+                max_turns_override=2,
+                temperature_override=0.2,
+                max_reasoning_chars_override=6_000,
+                max_tokens_override=3072 if caps.kind == "ignis" else None,
+            )
+            sub_results.append(("verify_audit", audit_res))
+            c_audit = extract_mcq_choice(audit_res.final_answer)
+            deep_meta["escalated"] = True
+            deep_meta["escalation_reason"] = audit_reason
+            deep_meta["resolution"] = "invariant_audit"
+            deep_meta["audit_choice"] = c_audit
+            chosen_ans = audit_res.final_answer if c_audit is not None else p1_res.final_answer
+            return _aggregate_results(
+                final_answer=chosen_ans,
+                overlay=overlay,
+                route_reason=route_reason,
+                compute_tier="deep",
+                caps=caps,
+                session_dir=session_dir,
+                sub_results=sub_results,
+                deep_meta=deep_meta,
+                elapsed_s=time.perf_counter() - t0,
+            )
+
         return _aggregate_results(
             final_answer=p1_res.final_answer,
             overlay=overlay,

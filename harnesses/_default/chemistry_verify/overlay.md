@@ -1,0 +1,4 @@
+- Offload early: run ONE `bash` check (`chem_check` or `python3` with `rdkit`, `py2opsin`, `sympy`, `scipy`) before spending >600 thinking tokens.
+- IUPAC names / organic reactions / rearrangements / stereochemistry: batch reactant + option names in ONE `chem_check iupac '<name1>' '<name2>' ...` call to get exact SMILES, formula, DBE, and CIP `(R)/(S)` offline — never guess IUPAC numbering or `(R)/(S)` priority mentally. Verify formula/DBE conservation and ignore minor spelling typos (e.g. `fluorine` vs `fluorene`) when connectivity/H-count matches uniquely.
+- Analytical / equilibrium / pH / Ksp / buffer / titration: solve exact mass, charge, and equilibrium equations (including solubility `Ksp` and excess `[H+]`/`[OH-]`) against all 4 options in `python3 -c`.
+- Keep `<think>` telegraphic: run 1 `bash` verification -> eliminate wrong options -> commit decisively in the exact requested format (`Answer: X`).

@@ -1,0 +1,29 @@
+{
+  "name": "chemistry_verify",
+  "description": "Graduate-level chemistry problems: organic reactions and rearrangements (Cope, Claisen, Michael, Wittig, Diels-Alder, reductions, synthesis), stereochemistry and CIP (R)/(S) or optical activity, NMR/FTIR/MS structure elucidation, inorganic or analytical stoichiometry, pH/Ksp/buffer/complexation equilibria. Do NOT choose for physics, biology, workspace Python bugfixes, CSV audits, or simple factual trivia.",
+  "keywords": [
+    "rearrangement",
+    "stereochemistry",
+    "enantiomer",
+    "optical activity",
+    "nmr",
+    "ftir",
+    "stoichiometry",
+    "ksp",
+    "ph",
+    "molar",
+    "carboxylic",
+    "organic",
+    "cope",
+    "michael",
+    "reducing agent",
+    "tetrahydro",
+    "hexahydro"
+  ],
+  "tool_manifest": [
+    "chem_check iupac '<NAME1>' '<NAME2>' ... — offline OPSIN IUPAC->SMILES + formula, MW, DBE, CIP (R)/(S), chirality (batch all options in 1 call)",
+    "chem_check info '<SMILES>' — canonical SMILES, formula, MW, DBE, CIP (R)/(S) centers, chiral/meso check",
+    "chem_check mw '<FORMULA>' — exact molar mass (e.g. chem_check mw 'Fe(OH)3')",
+    "chem_check cope '<SMILES>' a1 a2 a3 a4 a5 a6 — exact [3,3]-sigmatropic bond rewrite with RDKit sanitization"
+  ]
+}
