@@ -225,7 +225,7 @@ class FreeAdaptRunner:
         adapter_override: str | None = None,
     ) -> tuple[float | None, str | None]:
         """Resolve (wsp_scale, wsp_adapter). Auto-uses 'reason_sharp' at 2.0 on deep/tool
-        when Ignis advertises it and caller did not pin wsp_scale/wsp_adapter."""
+        whether advertised as slot 1 ('reason_sharp') or promoted to slot 0 ('default' beside 'trackb')."""
         adapters = caps.wsp_adapters if caps is not None else ()
         explicit_adapter = adapter_override or self.config.wsp_adapter
         if scale_override is not None:
@@ -243,8 +243,11 @@ class FreeAdaptRunner:
                 )
                 return scale, explicit_adapter
             return 0.0, None
-        if compute_tier in ("deep", "tool") and "reason_sharp" in adapters:
-            return self.config.auto_reason_sharp_scale, "reason_sharp"
+        if compute_tier in ("deep", "tool"):
+            if "reason_sharp" in adapters:
+                return self.config.auto_reason_sharp_scale, "reason_sharp"
+            if "trackb" in adapters and "default" in adapters:
+                return self.config.auto_reason_sharp_scale, "default"
         if compute_tier == "deep":
             return self.config.deep_wsp_scale, None
         if compute_tier == "tool":

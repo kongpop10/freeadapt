@@ -1508,6 +1508,14 @@ def test_reason_sharp_collector_zero_leakage_and_pairing(tmp_path: Path) -> None
 def test_wsp_adapter_multislot_discovery_and_routing(tmp_path: Path) -> None:
     from freeadapt.engine import sanitize_chat_payload
 
+    caps_promoted = EngineCapabilities(
+        kind="ignis",
+        base_url="http://127.0.0.1:8080",
+        model_id="daisyrose-heretic-v2-27b-ignis-16g",
+        supports_wsp_scale=True,
+        wsp_default_scale=2.0,
+        wsp_adapters=("default", "trackb"),
+    )
     caps_multi = EngineCapabilities(
         kind="ignis",
         base_url="http://127.0.0.1:8080",
@@ -1549,10 +1557,13 @@ def test_wsp_adapter_multislot_discovery_and_routing(tmp_path: Path) -> None:
     )
     assert "wsp_scale" not in req_basalt and "wsp_adapter" not in req_basalt
 
-    # 2. Runner auto-uses reason_sharp at 2.0 on deep/tool when advertised, else falls back to 0.0.
+    # 2. Runner auto-uses reason_sharp at 2.0 whether in slot 1 or promoted to slot 0 beside trackb.
     r_auto = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path))
     assert r_auto._resolve_wsp("deep", caps_multi) == (2.0, "reason_sharp")
     assert r_auto._resolve_wsp("tool", caps_multi) == (2.0, "reason_sharp")
+    assert r_auto._resolve_wsp("deep", caps_promoted) == (2.0, "default")
+    assert r_auto._resolve_wsp("tool", caps_promoted) == (2.0, "default")
+    assert r_auto._resolve_wsp("direct", caps_promoted) == (0.0, None)
     assert r_auto._resolve_wsp("direct", caps_multi) == (0.0, None)
     assert r_auto._resolve_wsp("deep", caps_single) == (0.0, None)
     assert r_auto._resolve_wsp("tool", caps_single) == (0.0, None)
@@ -1561,3 +1572,4 @@ def test_wsp_adapter_multislot_discovery_and_routing(tmp_path: Path) -> None:
     r_zero = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path, wsp_scale=0.0))
     assert r_zero._resolve_wsp("deep", caps_multi) == (0.0, None)
     assert r_zero._resolve_wsp("tool", caps_multi) == (0.0, None)
+    assert r_zero._resolve_wsp("deep", caps_promoted) == (0.0, None)

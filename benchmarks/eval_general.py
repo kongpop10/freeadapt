@@ -930,6 +930,7 @@ def run_freeadapt_task(
     mode: str,
     forced_overlay: str | None = None,
     wsp_scale: float | None = 0.0,
+    wsp_adapter: str | None = None,
     parallel_dual_lane: bool = True,
     parallel_threshold: float = 1.75,
 ) -> dict[str, Any]:
@@ -947,6 +948,7 @@ def run_freeadapt_task(
             parallel_dual_lane=parallel_dual_lane,
             parallel_difficulty_threshold=parallel_threshold,
             wsp_scale=wsp_scale,
+            wsp_adapter=wsp_adapter,
             progress_stderr=False,
         )
         t0 = time.perf_counter()
@@ -1043,6 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=0, help="Limit total tasks (0 = all)")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--wsp-scale", type=float, default=0.0)
+    parser.add_argument("--wsp-adapter", default=None)
     parser.add_argument("--raw-wsp-scale", type=float, default=None)
     parser.add_argument("--parallel-threshold", type=float, default=2.1)
     parser.add_argument("--no-parallel-lanes", action="store_true")
@@ -1064,7 +1067,7 @@ def main(argv: list[str] | None = None) -> int:
         caps = client.discover()
         print(
             f"[eval_general] model={caps.model_id} lanes={caps.decode_lanes} "
-            f"tasks={len(tasks)} modes={modes} wsp={args.wsp_scale}",
+            f"tasks={len(tasks)} modes={modes} wsp={args.wsp_scale} adapter={args.wsp_adapter}",
             flush=True,
         )
         for mode in modes:
@@ -1085,6 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
                             mode="general",
                             forced_overlay="general_reason",
                             wsp_scale=args.wsp_scale,
+                            wsp_adapter=args.wsp_adapter,
                             parallel_dual_lane=not args.no_parallel_lanes,
                             parallel_threshold=args.parallel_threshold,
                         )
@@ -1095,6 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
                             mode=mode,
                             forced_overlay=None,
                             wsp_scale=args.wsp_scale,
+                            wsp_adapter=args.wsp_adapter,
                             parallel_dual_lane=not args.no_parallel_lanes,
                             parallel_threshold=args.parallel_threshold,
                         )
