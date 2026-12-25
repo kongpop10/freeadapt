@@ -1,0 +1,20 @@
+{
+  "name": "science_verify",
+  "description": "Graduate-level physics, chemistry, biology, or hard theoretical science reasoning (especially complex conceptual or quantitative multiple-choice problems). Do NOT choose for workspace Python bugfixes, CSV audits, simple factual trivia, or pure format/word-count tasks.",
+  "keywords": [
+    "hamiltonian",
+    "quantum",
+    "eigenvalue",
+    "stoichiometry",
+    "reaction",
+    "molecular",
+    "spectroscopy",
+    "thermodynamic",
+    "relativity",
+    "lagrangian",
+    "multiple-choice",
+    "nmr",
+    "organic synthesis",
+    "pathway"
+  ]
+}

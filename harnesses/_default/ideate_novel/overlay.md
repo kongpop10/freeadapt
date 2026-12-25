@@ -1,0 +1,3 @@
+- Avoid textbook boilerplate; separate conventional baselines from genuinely novel mechanisms.
+- Surface hidden assumptions first, then invert at least one assumption or transfer a concrete mechanism from another discipline (control theory, thermodynamics, biology, compilers, information theory).
+- Ground every proposed idea with a concrete mechanism, main failure mode, and a falsifiable verification test (use `python3 -c` for quick toy sanity checks when quantitative).

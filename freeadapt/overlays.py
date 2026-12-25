@@ -12,6 +12,27 @@ from freeadapt.engine import LocalEngineClient
 from freeadapt.sandbox import BwrapBashSandbox, ExecResult
 
 MAX_OVERLAY_CHARS = 4_800  # ~1,200 tokens hard ceiling per 2607.08938v1 + Freehand balance.
+VALID_COMPUTE_TIERS = ("direct", "tool", "deep")
+DEEP_OVERLAYS = frozenset({"science_verify", "ideate_novel"})
+
+TIER_CRITERIA: dict[str, str] = {
+    "direct": (
+        "Simple single-fact trivia, definition, port/status code lookup, or one-step question "
+        "requiring NO tools, NO workspace files, NO multi-step derivation, and NO image inspection."
+    ),
+    "tool": (
+        "Coding, debugging, file/log inspection, CSV audit, image inspection, exact math/calculation, "
+        "or strict line/word/JSON format generation solved with bash/tools."
+    ),
+    "deep": (
+        "Hard graduate-level physics/chemistry/biology reasoning, complex conceptual multiple-choice "
+        "problems, or open-ended research/architecture brainstorming needing multi-angle exploration."
+    ),
+}
+
+_MCQ_OPTION_RE = re.compile(r"(?:^|\n)\s*A[\)\.]\s+.+\n\s*B[\)\.]\s+.+\n\s*C[\)\.]\s+.+\n\s*D[\)\.]\s+", re.DOTALL)
+_WORKSPACE_HINT_RE = re.compile(r"(/workspace\b|\.(?:py|csv|json|png|jpg|log|txt|md)\b|\bimage\b|\bfile\b)", re.I)
+_DIRECT_CONF_THRESHOLD = 0.85
 
 
 @dataclass(slots=True)
@@ -94,45 +115,106 @@ def load_overlay(harnesses_dir: Path, model_id: str, name: str) -> Overlay:
 
 
 class IngressRouter:
-    """0-VRAM task-cluster router: Ignis /v1/systemone primary, deterministic rule fallback."""
+    """0-VRAM 2D task-cluster + compute-tier router (Ignis /v1/systemone primary, rules fallback)."""
 
     def __init__(self, harnesses_dir: Path, *, min_confidence: float = 0.65) -> None:
         self.harnesses_dir = harnesses_dir
         self.min_confidence = min_confidence
 
-    def route(
+    @staticmethod
+    def _direct_allowed(task: str, overlay_name: str) -> bool:
+        if overlay_name != "open":
+            return False
+        if len(task) > 300:
+            return False
+        if _WORKSPACE_HINT_RE.search(task) or _MCQ_OPTION_RE.search(task):
+            return False
+        return True
+
+    @staticmethod
+    def _rule_tier(task: str, overlay_name: str) -> str:
+        if overlay_name in DEEP_OVERLAYS:
+            return "deep"
+        if _MCQ_OPTION_RE.search(task):
+            return "deep"
+        return "tool"
+
+    def route_2d(
         self,
         task: str,
         client: LocalEngineClient,
         *,
         forced_overlay: str | None = None,
-    ) -> tuple[Overlay, str]:
+        forced_tier: str | None = None,
+    ) -> tuple[Overlay, str, str]:
+        """Route a task to (overlay, compute_tier, route_reason) in a single 0-VRAM call."""
         caps = client.discover()
         overlays = discover_overlays(self.harnesses_dir, caps.model_id)
+
+        if forced_tier is not None and forced_tier not in VALID_COMPUTE_TIERS:
+            raise ValueError(f"Unknown compute tier {forced_tier!r}; valid: {VALID_COMPUTE_TIERS}")
 
         if forced_overlay:
             if forced_overlay not in overlays:
                 raise KeyError(f"Requested overlay {forced_overlay!r} not found in {sorted(overlays)}")
-            return overlays[forced_overlay], f"forced:{forced_overlay}"
+            ov = overlays[forced_overlay]
+            tier = forced_tier or self._rule_tier(task, ov.name)
+            return ov, tier, f"forced:{forced_overlay}|tier:{tier}"
 
         if len(overlays) <= 1:
-            return OPEN_OVERLAY, "only_open"
+            tier = forced_tier or "tool"
+            return OPEN_OVERLAY, tier, f"only_open|tier:{tier}"
 
-        # Primary 0-VRAM router on Ignis via POST /v1/systemone.
+        # Primary 0-VRAM 2D router on Ignis via a single batched POST /v1/systemone call.
         if caps.supports_systemone:
             criteria = {name: ov.description for name, ov in overlays.items()}
-            choice, conf, reason = client.systemone_choice(
-                state=task[:2000],
-                instructions=(
+            questions: dict[str, tuple[str, dict[str, str]]] = {
+                "route": (
                     "Choose the single best harness overlay for this task. "
-                    "Choose 'open' if the task is general or does not clearly match a specialized cluster."
-                ),
-                criteria=criteria,
-            )
+                    "Choose 'open' if the task is general or does not clearly match a specialized cluster.",
+                    criteria,
+                )
+            }
+            if forced_tier is None:
+                questions["tier"] = (
+                    "Choose the compute tier for this task. "
+                    "Only choose 'direct' for trivial single-fact lookups needing zero reasoning or tools.",
+                    TIER_CRITERIA,
+                )
+            results = client.systemone_multi_choice(state=task[:2000], questions=questions)
+            choice, conf, reason = results["route"]
             if choice in overlays and conf >= self.min_confidence:
-                return overlays[choice], f"systemone:{choice}({conf:.2f})"
-            fallback_ov, fb_reason = self._rule_route(task, overlays)
-            return fallback_ov, f"systemone_fallback({reason},{choice},{conf:.2f})->{fb_reason}"
+                ov = overlays[choice]
+                ov_reason = f"systemone:{choice}({conf:.2f})"
+            else:
+                ov, fb_reason = self._rule_route(task, overlays)
+                ov_reason = f"systemone_fallback({reason},{choice},{conf:.2f})->{fb_reason}"
+
+            if forced_tier is not None:
+                tier = forced_tier
+                tier_reason = f"forced_tier:{tier}"
+            else:
+                t_choice, t_conf, t_reason = results["tier"]
+                if ov.name in DEEP_OVERLAYS:
+                    tier = "deep"
+                    tier_reason = f"overlay_deep({t_choice},{t_conf:.2f})"
+                elif (
+                    t_choice == "direct"
+                    and t_conf >= _DIRECT_CONF_THRESHOLD
+                    and self._direct_allowed(task, ov.name)
+                ):
+                    tier = "direct"
+                    tier_reason = f"systemone_tier:direct({t_conf:.2f})"
+                elif t_choice == "deep" and t_conf >= self.min_confidence and ov.name == "open":
+                    tier = "deep"
+                    tier_reason = f"systemone_tier:deep({t_conf:.2f})"
+                elif t_choice in VALID_COMPUTE_TIERS and t_conf >= self.min_confidence and t_choice != "direct":
+                    tier = t_choice
+                    tier_reason = f"systemone_tier:{tier}({t_conf:.2f})"
+                else:
+                    tier = self._rule_tier(task, ov.name)
+                    tier_reason = f"tier_rule:{tier}({t_reason},{t_choice},{t_conf:.2f})"
+            return ov, tier, f"{ov_reason}|{tier_reason}"
 
         # Secondary 0-VRAM semantic router on Basalt via native response_format json_schema.
         if caps.supports_response_format:
@@ -146,11 +228,27 @@ class IngressRouter:
                 criteria=criteria,
             )
             if choice in overlays and conf >= self.min_confidence:
-                return overlays[choice], f"json_schema:{choice}"
-            fallback_ov, fb_reason = self._rule_route(task, overlays)
-            return fallback_ov, f"json_schema_fallback({reason},{choice})->{fb_reason}"
+                ov = overlays[choice]
+                ov_reason = f"json_schema:{choice}"
+            else:
+                ov, fb_reason = self._rule_route(task, overlays)
+                ov_reason = f"json_schema_fallback({reason},{choice})->{fb_reason}"
+            tier = forced_tier or self._rule_tier(task, ov.name)
+            return ov, tier, f"{ov_reason}|tier:{tier}"
 
-        return self._rule_route(task, overlays)
+        ov, ov_reason = self._rule_route(task, overlays)
+        tier = forced_tier or self._rule_tier(task, ov.name)
+        return ov, tier, f"{ov_reason}|tier:{tier}"
+
+    def route(
+        self,
+        task: str,
+        client: LocalEngineClient,
+        *,
+        forced_overlay: str | None = None,
+    ) -> tuple[Overlay, str]:
+        ov, _tier, reason = self.route_2d(task, client, forced_overlay=forced_overlay, forced_tier="tool")
+        return ov, reason.split("|", 1)[0]
 
     @staticmethod
     def _rule_route(task: str, overlays: dict[str, Overlay]) -> tuple[Overlay, str]:

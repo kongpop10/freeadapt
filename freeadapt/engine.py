@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
@@ -58,8 +60,117 @@ class ChatTurnResult:
     total_s: float = 0.0
     decode_tok_s: float = 0.0
     prefill_tok_s: float = 0.0
+    cot_breaker_reason: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     timings: dict[str, Any] = field(default_factory=dict)
+
+
+_DOUBT_PIVOT_RE = re.compile(
+    r"\b(?:wait|actually|hold on|let me (?:recheck|double[- ]check|re-evaluate|reconsider)|hmm|on second thought)\b",
+    re.IGNORECASE,
+)
+_MCQ_CONCLUDE_RE = re.compile(
+    r"(?i:(?:therefore|thus|so|hence|conclude|final\s+answer|answer\s+is|correct\s+(?:option|choice|answer)))"
+    r"[^.\n]{0,80}\b(?i:(?:option|choice|answer)\s+(?:is\s+)?|(?:is|:)\s+)[\(\[\*]*([A-D])[\)\]\*]?(?=\s|[.,;:\)\]]|$)"
+)
+
+
+@dataclass(slots=True)
+class CoTBreakerConfig:
+    """Configuration for live streaming Chain-of-Thought circuit breaking."""
+
+    enabled: bool = True
+    max_reasoning_chars: int = 15_000
+    min_check_chars: int = 2_000
+    check_interval_chars: int = 256
+    zlib_ratio_threshold: float = 0.16
+    doubt_pivot_threshold: int = 6
+    trigram_novelty_threshold: float = 0.48
+    answer_converge_min_chars: int = 4_800
+
+
+class CoTCircuitBreaker:
+    """Detects runaway loops, circular doubt spirals, and converged re-checks in <think>."""
+
+    def __init__(self, config: CoTBreakerConfig | None = None) -> None:
+        self.config = config or CoTBreakerConfig()
+        self._buf: list[str] = []
+        self._total_chars = 0
+        self._next_check_at = self.config.min_check_chars
+        self.tripped_reason: str | None = None
+
+    @staticmethod
+    def count_doubt_pivots(text: str) -> int:
+        return len(_DOUBT_PIVOT_RE.findall(text))
+
+    @staticmethod
+    def _trigram_novelty(text: str) -> float:
+        words = re.findall(r"[a-zA-Z0-9_]+", text.lower())
+        if len(words) < 12:
+            return 1.0
+        trigrams = list(zip(words, words[1:], words[2:]))
+        return len(set(trigrams)) / max(1, len(trigrams))
+
+    @staticmethod
+    def _has_repeated_block(tail: str, block_len: int = 48, min_repeats: int = 3) -> bool:
+        if len(tail) < block_len * min_repeats:
+            return False
+        seen: dict[str, int] = {}
+        step = 16
+        for i in range(0, len(tail) - block_len + 1, step):
+            seg = tail[i : i + block_len]
+            if not seg.strip():
+                continue
+            cnt = seen.get(seg, 0) + 1
+            if cnt >= min_repeats:
+                return True
+            seen[seg] = cnt
+        return False
+
+    def feed(self, chunk: str) -> str | None:
+        if not self.config.enabled or not chunk or self.tripped_reason is not None:
+            return self.tripped_reason
+        self._buf.append(chunk)
+        self._total_chars += len(chunk)
+
+        if self.config.max_reasoning_chars > 0 and self._total_chars >= self.config.max_reasoning_chars:
+            self.tripped_reason = "max_chars"
+            return self.tripped_reason
+
+        if self._total_chars < self._next_check_at:
+            return None
+        self._next_check_at = self._total_chars + max(64, self.config.check_interval_chars)
+
+        full = "".join(self._buf)
+        tail_zlib = full[-1600:]
+        if len(tail_zlib) >= 1200:
+            raw = tail_zlib.encode("utf-8", errors="ignore")
+            ratio = len(zlib.compress(raw, level=6)) / max(1, len(raw))
+            if ratio < self.config.zlib_ratio_threshold:
+                self.tripped_reason = f"repetition_zlib({ratio:.2f})"
+                return self.tripped_reason
+
+        tail = full[-2400:]
+        if self._has_repeated_block(tail):
+            self.tripped_reason = "repetition_phrase"
+            return self.tripped_reason
+
+        if self._total_chars >= 3_200:
+            recent = full[-1600:]
+            pivots = self.count_doubt_pivots(recent)
+            novelty = self._trigram_novelty(recent)
+            if pivots >= self.config.doubt_pivot_threshold and novelty < self.config.trigram_novelty_threshold:
+                self.tripped_reason = f"hesitation_spiral(pivots={pivots},nov={novelty:.2f})"
+                return self.tripped_reason
+
+        if self._total_chars >= self.config.answer_converge_min_chars:
+            conclusions = [m.upper() for m in _MCQ_CONCLUDE_RE.findall(full[-3600:])]
+            if len(conclusions) >= 2 and conclusions[-1] == conclusions[-2]:
+                if self.count_doubt_pivots(full[-400:]) >= 1:
+                    self.tripped_reason = f"answer_converged({conclusions[-1]})"
+                    return self.tripped_reason
+
+        return None
 
 
 class ReasoningNormalizer:
@@ -324,6 +435,55 @@ class LocalEngineClient:
             pass
         return None
 
+    def systemone_multi_choice(
+        self,
+        state: str,
+        questions: dict[str, tuple[str, dict[str, str]]],
+        *,
+        timeout_s: float = 15.0,
+    ) -> dict[str, tuple[str | None, float, str]]:
+        """Batch zero-VRAM choice classification via single Ignis POST /v1/systemone call."""
+        caps = self.discover()
+        if not caps.supports_systemone:
+            return {k: (None, 0.0, "unsupported") for k in questions}
+        q_payload = {
+            name: {
+                "type": "choice",
+                "instructions": instr,
+                "criteria": crit,
+            }
+            for name, (instr, crit) in questions.items()
+        }
+        payload = {
+            "state": state,
+            "questions": q_payload,
+            "enable_thinking": False,
+        }
+        try:
+            r = self._client.post(f"{self.base_url}/v1/systemone", json=payload, timeout=timeout_s)
+            if r.status_code == 503:
+                return {k: (None, 0.0, "http_503") for k in questions}
+            r.raise_for_status()
+            body = r.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            err = f"error:{exc}"
+            return {k: (None, 0.0, err) for k in questions}
+
+        answers = body.get("answers") or {}
+        out: dict[str, tuple[str | None, float, str]] = {}
+        for name in questions:
+            ans = answers.get(name) or {}
+            if ans.get("type") == "error":
+                out[name] = (None, 0.0, str(ans.get("code") or "systemone_error"))
+                continue
+            choice = ans.get("choice")
+            probs = ans.get("probabilities") or {}
+            conf = ans.get("confidence")
+            if conf is None and isinstance(probs, dict) and probs:
+                conf = max(float(v) for v in probs.values())
+            out[name] = (str(choice) if choice is not None else None), float(conf or 0.0), "ok"
+        return out
+
     def systemone_choice(
         self,
         state: str,
@@ -336,38 +496,12 @@ class LocalEngineClient:
 
         Returns (choice_key_or_None, confidence, reason).
         """
-        caps = self.discover()
-        if not caps.supports_systemone:
-            return None, 0.0, "unsupported"
-        payload = {
-            "state": state,
-            "questions": {
-                "route": {
-                    "type": "choice",
-                    "instructions": instructions,
-                    "criteria": criteria,
-                }
-            },
-            "enable_thinking": False,
-        }
-        try:
-            r = self._client.post(f"{self.base_url}/v1/systemone", json=payload, timeout=timeout_s)
-            if r.status_code == 503:
-                return None, 0.0, "http_503"
-            r.raise_for_status()
-            body = r.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            return None, 0.0, f"error:{exc}"
-
-        ans = (body.get("answers") or {}).get("route") or {}
-        if ans.get("type") == "error":
-            return None, 0.0, str(ans.get("code") or "systemone_error")
-        choice = ans.get("choice")
-        probs = ans.get("probabilities") or {}
-        conf = ans.get("confidence")
-        if conf is None and isinstance(probs, dict) and probs:
-            conf = max(float(v) for v in probs.values())
-        return (str(choice) if choice is not None else None), float(conf or 0.0), "ok"
+        res = self.systemone_multi_choice(
+            state=state,
+            questions={"route": (instructions, criteria)},
+            timeout_s=timeout_s,
+        )
+        return res["route"]
 
     def structured_choice(
         self,
@@ -434,6 +568,7 @@ class LocalEngineClient:
         pinned_date: str | None = None,
         max_retries: int = 4,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
+        cot_breaker: CoTCircuitBreaker | None = None,
     ) -> ChatTurnResult:
         """Stream /v1/chat/completions with engine sanitization, retries, and exact KV telemetry."""
         caps = self.discover()
@@ -455,7 +590,17 @@ class LocalEngineClient:
         while True:
             attempt += 1
             try:
-                return self._stream_once(url, req, headers, on_progress=on_progress)
+                res = self._stream_once(
+                    url,
+                    req,
+                    headers,
+                    on_progress=on_progress,
+                    cot_breaker=cot_breaker,
+                )
+                if res.cot_breaker_reason and caps.kind == "ignis":
+                    # Give Ignis ~180ms to release the aborted decode lane before follow-up synthesis.
+                    time.sleep(0.18)
+                return res
             except UpstreamBusyError as exc:
                 if attempt >= max_retries:
                     raise
@@ -469,6 +614,7 @@ class LocalEngineClient:
         headers: dict[str, str],
         *,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
+        cot_breaker: CoTCircuitBreaker | None = None,
     ) -> ChatTurnResult:
         t0 = time.perf_counter()
         first_token_t: float | None = None
@@ -477,6 +623,7 @@ class LocalEngineClient:
         reasoning_parts: list[str] = []
         calls_by_idx: dict[int, list[Any]] = {}
         finish_reason: str | None = None
+        cot_breaker_reason: str | None = None
         usage: dict[str, Any] = {}
         timings: dict[str, Any] = {}
 
@@ -531,6 +678,12 @@ class LocalEngineClient:
                     if first_token_t is None:
                         first_token_t = time.perf_counter()
                     reasoning_parts.append(r_txt)
+                    if cot_breaker is not None and not content_parts and not calls_by_idx:
+                        tripped = cot_breaker.feed(r_txt)
+                        if tripped is not None:
+                            cot_breaker_reason = tripped
+                            finish_reason = f"cot_breaker:{tripped}"
+                            break
                 if c_txt:
                     if first_token_t is None:
                         first_token_t = time.perf_counter()
@@ -564,10 +717,15 @@ class LocalEngineClient:
                 }
             )
 
+        content_full = "".join(content_parts)
+        reasoning_full = "".join(reasoning_parts)
         prompt_tokens = int(usage.get("prompt_tokens") or 0)
         completion_tokens = int(usage.get("completion_tokens") or 0)
         cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         reasoning_tokens = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+        if cot_breaker_reason is not None and completion_tokens == 0 and reasoning_full:
+            reasoning_tokens = max(1, int(len(reasoning_full) / 2.7))
+            completion_tokens = reasoning_tokens + int(len(content_full) / 2.7)
         uncached_prompt = max(0, prompt_tokens - cached_tokens)
         decode_tok_s = float(timings.get("predicted_per_second") or 0.0)
         if decode_tok_s <= 0.0 and completion_tokens > 1:
@@ -577,8 +735,8 @@ class LocalEngineClient:
             prefill_tok_s = uncached_prompt / max(1e-3, ttft_s)
 
         return ChatTurnResult(
-            content="".join(content_parts),
-            reasoning_content="".join(reasoning_parts),
+            content=content_full,
+            reasoning_content=reasoning_full,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             prompt_tokens=prompt_tokens,
@@ -589,6 +747,7 @@ class LocalEngineClient:
             total_s=total_s,
             decode_tok_s=decode_tok_s,
             prefill_tok_s=prefill_tok_s,
+            cot_breaker_reason=cot_breaker_reason,
             usage=usage,
             timings=timings,
         )
