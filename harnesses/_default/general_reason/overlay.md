@@ -1,0 +1,7 @@
+- Formalize first (<=500 think tokens): extract exact variables, constraints, symmetries, conservation laws, or asymptotic bounds.
+- Ground in executable code early via `bash` (`python3 -c` with `sympy`, `z3`, `numpy`, `scipy`, `networkx`, `rdkit`, `fractions`):
+  - Math / combinatorics / number theory: brute-force small N (N=1..8) or encode constraints in `z3`/`sympy` to test formulas before generalizing.
+  - Algorithms / optimization: pit candidate logic against a short brute-force oracle + randomized stress tests and time-test large N before finishing.
+  - Science / quantitative reasoning: verify units, limiting regimes, conservation laws, and exact numerical/symbolic solutions.
+- Falsify before committing: try to construct one edge case or counterexample (N=0,1,2, boundary values, tie-breaks) that breaks your answer.
+- Keep `<think>` telegraphic; never circularly re-verify a script-proven result; output the exact requested final format.

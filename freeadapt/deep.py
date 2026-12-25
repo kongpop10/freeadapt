@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+from fractions import Fraction
 import json
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from freeadapt.engine import CoTCircuitBreaker, EngineCapabilities
+from freeadapt.engine import CoTCircuitBreaker, EngineCapabilities, LocalEngineClient
 from freeadapt.overlays import Overlay
 
 if TYPE_CHECKING:
@@ -45,6 +48,371 @@ def is_mcq_task(task: str) -> bool:
             task,
             re.DOTALL,
         )
+    )
+
+
+def extract_comparable_answer(task: str, text: str) -> str | None:
+    """Extract normalized MCQ choice or concise exact answer (boxed / Answer: X) for consensus checks."""
+    if not text:
+        return None
+    if is_mcq_task(task):
+        return extract_mcq_choice(text)
+    s = text.strip()
+    boxed = re.findall(r"\\boxed\{([^{}]+)\}", s)
+    if boxed:
+        return boxed[-1].strip().strip("$").rstrip(".")
+    ans_m = re.findall(r"(?i)(?:final\s+)?answer\s*[:=]\s*([^\n]+)", s)
+    if ans_m:
+        cand = ans_m[-1].strip().strip("*`$ ").rstrip(".")
+        if cand and len(cand) <= 80:
+            return cand
+    return None
+
+
+def answers_equivalent(a: str | None, b: str | None) -> bool:
+    """Check whether two extracted concise answers match exactly or numerically/rationally."""
+    if not a or not b:
+        return False
+    na = re.sub(r"[\s,$]+", "", a.strip()).lower()
+    nb = re.sub(r"[\s,$]+", "", b.strip()).lower()
+    if na == nb:
+        return True
+    try:
+        fa = Fraction(na)
+        fb = Fraction(nb)
+        return fa == fb
+    except (ValueError, ZeroDivisionError):
+        pass
+    try:
+        xa = float(na)
+        xb = float(nb)
+        return abs(xa - xb) <= 1e-6 * max(1.0, abs(xa), abs(xb))
+    except ValueError:
+        return False
+
+
+def _workspace_is_small(workspace_dir: Path, *, max_files: int = 40) -> bool:
+    count = 0
+    if not workspace_dir.is_dir():
+        return True
+    for p in workspace_dir.rglob("*"):
+        if ".freeadapt" in p.parts or ".git" in p.parts:
+            continue
+        if p.is_file():
+            count += 1
+            if count > max_files:
+                return False
+    return True
+
+
+def _clone_small_workspace(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    if not src.is_dir():
+        return
+    for item in src.iterdir():
+        if item.name in (".freeadapt", ".git", "__pycache__"):
+            continue
+        target = dst / item.name
+        if item.is_dir():
+            shutil.copytree(item, target, dirs_exist_ok=True)
+        elif item.is_file():
+            shutil.copy2(item, target)
+
+
+def _sync_workspace_back(src: Path, dst: Path) -> None:
+    if not src.is_dir():
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        if item.name in (".freeadapt", ".git", "__pycache__"):
+            continue
+        target = dst / item.name
+        if item.is_dir():
+            shutil.copytree(item, target, dirs_exist_ok=True)
+        elif item.is_file():
+            shutil.copy2(item, target)
+
+
+def _zero_decode_tournament(
+    runner: FreeAdaptRunner,
+    task: str,
+    s1: str,
+    s2: str,
+    lane1_tools: int,
+    lane2_tools: int,
+    lane1_breaker: str | None,
+    lane2_breaker: str | None,
+    caps: EngineCapabilities,
+) -> dict[str, Any]:
+    """Use Ignis /v1/systemone (0 decode tokens) to score two disagreeing lanes before adjudicating."""
+    if not caps.supports_systemone or not hasattr(runner.client, "systemone_decide"):
+        return {}
+    state = (
+        f"Problem:\n{task[:1200]}\n\n"
+        f"Lane 1 (tool_calls={lane1_tools}, breaker={lane1_breaker or 'none'}):\n{s1[:900]}\n\n"
+        f"Lane 2 (tool_calls={lane2_tools}, breaker={lane2_breaker or 'none'}):\n{s2[:900]}"
+    )
+    rubric = [
+        "0: flawed, unverified guess, or broken logic",
+        "1: plausible reasoning but unverified or incomplete",
+        "2: solid derivation with partial verification",
+        "3: rigorous derivation confirmed by executable calculation or exact invariant",
+    ]
+    raw = runner.client.systemone_decide(
+        state=state,
+        questions={
+            "lane1_rigor": {
+                "type": "score",
+                "instructions": "Rate the logical rigor and verification quality of Lane 1.",
+                "criteria": rubric,
+            },
+            "lane2_rigor": {
+                "type": "score",
+                "instructions": "Rate the logical rigor and verification quality of Lane 2.",
+                "criteria": rubric,
+            },
+            "winner": {
+                "type": "choice",
+                "instructions": "Pick which lane is better verified and more likely correct, or 'uncertain' if a decisive check is needed.",
+                "criteria": {
+                    "lane1": "Lane 1 is clearly better verified and avoids flaws present in Lane 2.",
+                    "lane2": "Lane 2 is clearly better verified and avoids flaws present in Lane 1.",
+                    "uncertain": "Both lanes are plausible or disagree on a non-trivial step requiring a decisive test.",
+                },
+            },
+        },
+    )
+    out: dict[str, Any] = {}
+    for k in ("lane1_rigor", "lane2_rigor"):
+        ans = raw.get(k) or {}
+        if ans.get("type") != "error" and ans.get("score") is not None:
+            out[k] = round(float(ans["score"]), 3)
+    w_ans = raw.get("winner") or {}
+    if w_ans.get("type") != "error" and w_ans.get("choice") is not None:
+        out["winner"] = str(w_ans["choice"])
+        out["winner_conf"] = round(float(w_ans.get("confidence") or 0.0), 3)
+    return out
+
+
+def run_parallel_dual_lane(
+    runner: FreeAdaptRunner,
+    task: str,
+    overlay: Overlay,
+    route_reason: str,
+    caps: EngineCapabilities,
+    session_dir: Path,
+    *,
+    difficulty_score: float | None = None,
+) -> RunResult:
+    """Concurrent KV-shared orthogonal dual-lane search across Ignis decode_lanes >= 2."""
+    t0 = time.perf_counter()
+    lane1_dir = session_dir / "lane1"
+    lane2_dir = session_dir / "lane2"
+    lane1_ws = lane1_dir / "ws"
+    lane2_ws = lane2_dir / "ws"
+    _clone_small_workspace(runner.config.workspace_dir, lane1_ws)
+    _clone_small_workspace(runner.config.workspace_dir, lane2_ws)
+
+    lane1_directive = (
+        "[Lane 1: Constructive] Derive directly from first principles. "
+        "Ground any algebra, recurrence, numerical check, or algorithm with one concise `bash` check early."
+    )
+    lane2_directive = (
+        "[Lane 2: Orthogonal / Dual] Solve independently from an orthogonal angle: "
+        "small-N brute-force oracle, invariants/symmetries, limiting cases, dual formulation, "
+        "or falsification by counterexample via `bash`."
+    )
+
+    lane_max_turns = min(runner.config.max_turns, 3)
+    lane_max_tok = runner.config.max_tokens or (3072 if caps.kind == "ignis" else None)
+    lane_max_r = min(runner.config.max_reasoning_chars, 7_500)
+
+    def _run_lane(
+        label: str,
+        directive: str,
+        l_dir: Path,
+        l_ws: Path,
+        temp: float | None,
+        stagger_s: float,
+    ) -> RunResult:
+        if stagger_s > 0:
+            time.sleep(stagger_s)
+        local_client: LocalEngineClient | None = None
+        if runner._owns_client:
+            local_client = LocalEngineClient(runner.config.base_url)
+            local_client._caps = caps
+        try:
+            return runner._run_single_loop(
+                task,
+                overlay=overlay,
+                route_reason=f"{route_reason}|{label}",
+                compute_tier="deep",
+                caps=caps,
+                session_dir=l_dir,
+                max_turns_override=lane_max_turns,
+                temperature_override=temp,
+                max_reasoning_chars_override=lane_max_r,
+                max_tokens_override=lane_max_tok,
+                extra_user_message=directive,
+                workspace_override=l_ws,
+                client_override=local_client,
+            )
+        finally:
+            if local_client is not None:
+                local_client.close()
+
+    # Stagger Lane 2 by 0.15s on live Ignis so Lane 1 prefills the shared system+task KV prefix first.
+    stagger = 0.15 if runner._owns_client else 0.0
+    l2_temp = runner.config.temperature if runner.config.temperature is not None else 0.65
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_run_lane, "lane1", lane1_directive, lane1_dir, lane1_ws, runner.config.temperature, 0.0)
+        f2 = pool.submit(_run_lane, "lane2", lane2_directive, lane2_dir, lane2_ws, max(0.6, l2_temp), stagger)
+        r1 = f1.result()
+        r2 = f2.result()
+
+    sub_results: list[tuple[str, RunResult]] = [("lane1", r1), ("lane2", r2)]
+    r1_reasoning, r1_breaker = _read_reasoning_from_traj(r1)
+    r2_reasoning, r2_breaker = _read_reasoning_from_traj(r2)
+    l1_tools = sum(int(tm.get("tool_calls") or 0) for tm in r1.turn_metrics)
+    l2_tools = sum(int(tm.get("tool_calls") or 0) for tm in r2.turn_metrics)
+
+    c1 = extract_comparable_answer(task, r1.final_answer)
+    c2 = extract_comparable_answer(task, r2.final_answer)
+    mcq = is_mcq_task(task)
+
+    deep_meta: dict[str, Any] = {
+        "mode": "parallel_dual_lane",
+        "difficulty_score": difficulty_score,
+        "lane1_answer": c1,
+        "lane2_answer": c2,
+        "lane1_tools": l1_tools,
+        "lane2_tools": l2_tools,
+        "lane1_breaker": r1_breaker,
+        "lane2_breaker": r2_breaker,
+    }
+
+    # 1. Consensus fast-exit (MCQ or exact math/numeric equivalence).
+    if c1 is not None and c2 is not None and answers_equivalent(c1, c2):
+        pick_lane2 = (l2_tools > l1_tools) or (r1_breaker is not None and r2_breaker is None)
+        winner_res, winner_ws, winner_tag = (r2, lane2_ws, "lane2") if pick_lane2 else (r1, lane1_ws, "lane1")
+        _sync_workspace_back(winner_ws, runner.config.workspace_dir)
+        deep_meta["resolution"] = "parallel_consensus"
+        deep_meta["winner"] = winner_tag
+        return _aggregate_results(
+            final_answer=winner_res.final_answer,
+            overlay=overlay,
+            route_reason=route_reason,
+            compute_tier="deep",
+            caps=caps,
+            session_dir=session_dir,
+            sub_results=sub_results,
+            deep_meta=deep_meta,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    # 2. Single valid MCQ answer fast-exit.
+    if mcq and (c1 is None) != (c2 is None):
+        winner_res, winner_ws, winner_tag = (r1, lane1_ws, "lane1") if c1 is not None else (r2, lane2_ws, "lane2")
+        _sync_workspace_back(winner_ws, runner.config.workspace_dir)
+        deep_meta["resolution"] = "parallel_single_valid"
+        deep_meta["winner"] = winner_tag
+        return _aggregate_results(
+            final_answer=winner_res.final_answer,
+            overlay=overlay,
+            route_reason=route_reason,
+            compute_tier="deep",
+            caps=caps,
+            session_dir=session_dir,
+            sub_results=sub_results,
+            deep_meta=deep_meta,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    # 3. Disagreement (or free-form/workspace task): 0-decode /v1/systemone tournament first.
+    s1 = extract_concise_summary(r1.final_answer, r1_reasoning)
+    s2 = extract_concise_summary(r2.final_answer, r2_reasoning)
+    tourn = _zero_decode_tournament(runner, task, s1, s2, l1_tools, l2_tools, r1_breaker, r2_breaker, caps)
+    if tourn:
+        deep_meta["tournament"] = tourn
+
+    t_winner = tourn.get("winner")
+    t_conf = float(tourn.get("winner_conf") or 0.0)
+    if t_winner == "lane1" and t_conf >= 0.85 and l1_tools > 0 and (l2_tools == 0 or r2_breaker is not None):
+        _sync_workspace_back(lane1_ws, runner.config.workspace_dir)
+        deep_meta["resolution"] = "tournament_fast_pick"
+        deep_meta["winner"] = "lane1"
+        return _aggregate_results(
+            final_answer=r1.final_answer,
+            overlay=overlay,
+            route_reason=route_reason,
+            compute_tier="deep",
+            caps=caps,
+            session_dir=session_dir,
+            sub_results=sub_results,
+            deep_meta=deep_meta,
+            elapsed_s=time.perf_counter() - t0,
+        )
+    if t_winner == "lane2" and t_conf >= 0.85 and l2_tools > 0 and (l1_tools == 0 or r1_breaker is not None):
+        _sync_workspace_back(lane2_ws, runner.config.workspace_dir)
+        deep_meta["resolution"] = "tournament_fast_pick"
+        deep_meta["winner"] = "lane2"
+        return _aggregate_results(
+            final_answer=r2.final_answer,
+            overlay=overlay,
+            route_reason=route_reason,
+            compute_tier="deep",
+            caps=caps,
+            session_dir=session_dir,
+            sub_results=sub_results,
+            deep_meta=deep_meta,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    # 4. Seed workspace with stronger lane and run 1 focused executable falsification adjudicator.
+    seed_ws = lane2_ws if (t_winner == "lane2" or (l2_tools > l1_tools and t_winner != "lane1")) else lane1_ws
+    _sync_workspace_back(seed_ws, runner.config.workspace_dir)
+
+    tourn_note = ""
+    if tourn:
+        tourn_note = (
+            f"\nPre-check rigor scores: lane1={tourn.get('lane1_rigor')}, "
+            f"lane2={tourn.get('lane2_rigor')}, lean={t_winner}({t_conf:.2f}).\n"
+        )
+    adj_prompt = (
+        f"Original Problem:\n{task}\n\n"
+        f"--- Lane 1 (Constructive, answer={c1 or 'see below'}, tool_calls={l1_tools}) ---\n{s1}\n\n"
+        f"--- Lane 2 (Orthogonal, answer={c2 or 'see below'}, tool_calls={l2_tools}) ---\n{s2}\n"
+        f"{tourn_note}\n"
+        "The two independent lanes disagreed or produced distinct solutions. "
+        "Run ONE decisive `bash` script (`python3`/`sympy`/`z3`/`rdkit`/stress test) targeting the exact step where they diverge "
+        "to falsify the wrong lane (and update workspace files if required). "
+        "Then output the single verified final answer in the Original Problem's exact format."
+    )
+    adj_res = runner._run_single_loop(
+        adj_prompt,
+        overlay=overlay,
+        route_reason=f"{route_reason}|adjudicate",
+        compute_tier="deep",
+        caps=caps,
+        session_dir=session_dir / "adjudicate",
+        max_turns_override=3,
+        temperature_override=0.2,
+        max_reasoning_chars_override=6_500,
+        max_tokens_override=3072 if caps.kind == "ignis" else None,
+    )
+    sub_results.append(("adjudicate", adj_res))
+    deep_meta["resolution"] = "parallel_adjudicated"
+    deep_meta["adjudicated_answer"] = extract_comparable_answer(task, adj_res.final_answer)
+    return _aggregate_results(
+        final_answer=adj_res.final_answer,
+        overlay=overlay,
+        route_reason=route_reason,
+        compute_tier="deep",
+        caps=caps,
+        session_dir=session_dir,
+        sub_results=sub_results,
+        deep_meta=deep_meta,
+        elapsed_s=time.perf_counter() - t0,
     )
 
 
@@ -189,13 +557,32 @@ def run_science_dual_path(
     route_reason: str,
     caps: EngineCapabilities,
     session_dir: Path,
+    *,
+    difficulty_score: float | None = None,
 ) -> RunResult:
-    """Adaptive dual-path solver: fast-exit decisive Path 1, escalate uncertain/spiraled paths."""
+    """Adaptive dual-path solver: parallel KV-shared lanes on hard tasks, fast-exit sequential otherwise."""
+    if (
+        runner.config.parallel_dual_lane
+        and caps.decode_lanes >= 2
+        and difficulty_score is not None
+        and difficulty_score >= runner.config.parallel_difficulty_threshold
+        and _workspace_is_small(runner.config.workspace_dir)
+    ):
+        return run_parallel_dual_lane(
+            runner,
+            task,
+            overlay,
+            route_reason,
+            caps,
+            session_dir,
+            difficulty_score=difficulty_score,
+        )
+
     t0 = time.perf_counter()
     sub_results: list[tuple[str, RunResult]] = []
 
     p1_dir = session_dir / "path1"
-    p1_max_tok = runner.config.max_tokens or (6144 if caps.kind == "ignis" else None)
+    p1_max_tok = runner.config.max_tokens or (4608 if caps.kind == "ignis" else None)
     p1_res = runner._run_single_loop(
         task,
         overlay=overlay,
@@ -203,8 +590,8 @@ def run_science_dual_path(
         compute_tier="deep",
         caps=caps,
         session_dir=p1_dir,
-        max_turns_override=min(runner.config.max_turns, 5),
-        max_reasoning_chars_override=runner.config.max_reasoning_chars,
+        max_turns_override=min(runner.config.max_turns, 4),
+        max_reasoning_chars_override=min(runner.config.max_reasoning_chars, 10_000),
         max_tokens_override=p1_max_tok,
     )
     sub_results.append(("path1", p1_res))
@@ -232,6 +619,25 @@ def run_science_dual_path(
             p1_max_tok,
             p1_breaker,
         )
+        # Zero-decode /v1/decide confidence check when Path 1 answered without running any tool.
+        if (
+            not need_audit
+            and p1_tool_calls == 0
+            and caps.supports_systemone
+            and hasattr(runner.client, "decide_noul")
+            and (mcq or overlay.name in ("general_reason", "science_verify", "chemistry_verify"))
+            and p1_res.total_completion_tokens >= 1200
+        ):
+            s1_probe = extract_concise_summary(p1_res.final_answer, p1_reasoning, max_chars=900)
+            noul_p, _ = runner.client.decide_noul(
+                state=f"Problem:\n{task[:1200]}\n\nProposed solution (no code executed):\n{s1_probe}",
+                instructions="Is this proposed answer rigorously derived and completely free of algebraic, logical, or edge-case flaws?",
+            )
+            if noul_p is not None:
+                deep_meta["p1_noul_confidence"] = round(noul_p, 3)
+                if noul_p < 0.65:
+                    need_audit = True
+                    audit_reason = f"low_noul_confidence({noul_p:.2f})"
         if need_audit:
             s1 = extract_concise_summary(p1_res.final_answer, p1_reasoning, max_chars=700)
             audit_prompt = (

@@ -446,6 +446,74 @@ class LocalEngineClient:
             pass
         return None
 
+    def systemone_decide(
+        self,
+        state: str,
+        questions: dict[str, dict[str, Any]],
+        *,
+        timeout_s: float = 15.0,
+    ) -> dict[str, dict[str, Any]]:
+        """Zero-decode batched choice/score/noul inference via Ignis POST /v1/systemone."""
+        caps = self.discover()
+        if not caps.supports_systemone:
+            return {k: {"type": "error", "code": "unsupported"} for k in questions}
+        payload = {
+            "state": state,
+            "questions": questions,
+            "enable_thinking": False,
+        }
+        try:
+            r = self._client.post(f"{self.base_url}/v1/systemone", json=payload, timeout=timeout_s)
+            if r.status_code == 503:
+                return {k: {"type": "error", "code": "http_503"} for k in questions}
+            r.raise_for_status()
+            body = r.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            err = f"error:{exc}"
+            return {k: {"type": "error", "code": err} for k in questions}
+
+        answers = body.get("answers") or {}
+        out: dict[str, dict[str, Any]] = {}
+        for name in questions:
+            ans = answers.get(name)
+            out[name] = ans if isinstance(ans, dict) else {"type": "error", "code": "missing"}
+        return out
+
+    def decide_noul(
+        self,
+        state: str,
+        instructions: str,
+        *,
+        timeout_s: float = 15.0,
+    ) -> tuple[float | None, str]:
+        """Zero-decode calibrated binary probability via Ignis POST /v1/systemone noul."""
+        res = self.systemone_decide(
+            state=state,
+            questions={"q": {"type": "noul", "instructions": instructions}},
+            timeout_s=timeout_s,
+        )["q"]
+        if res.get("type") == "error" or res.get("noul") is None:
+            return None, str(res.get("code") or "systemone_error")
+        return float(res["noul"]), "ok"
+
+    def decide_score(
+        self,
+        state: str,
+        instructions: str,
+        criteria: list[str],
+        *,
+        timeout_s: float = 15.0,
+    ) -> tuple[float | None, float, str]:
+        """Zero-decode calibrated rubric expectation via Ignis POST /v1/systemone score."""
+        res = self.systemone_decide(
+            state=state,
+            questions={"q": {"type": "score", "instructions": instructions, "criteria": criteria}},
+            timeout_s=timeout_s,
+        )["q"]
+        if res.get("type") == "error" or res.get("score") is None:
+            return None, 0.0, str(res.get("code") or "systemone_error")
+        return float(res["score"]), float(res.get("confidence") or 0.0), "ok"
+
     def systemone_multi_choice(
         self,
         state: str,
@@ -454,9 +522,6 @@ class LocalEngineClient:
         timeout_s: float = 15.0,
     ) -> dict[str, tuple[str | None, float, str]]:
         """Batch zero-VRAM choice classification via single Ignis POST /v1/systemone call."""
-        caps = self.discover()
-        if not caps.supports_systemone:
-            return {k: (None, 0.0, "unsupported") for k in questions}
         q_payload = {
             name: {
                 "type": "choice",
@@ -465,22 +530,7 @@ class LocalEngineClient:
             }
             for name, (instr, crit) in questions.items()
         }
-        payload = {
-            "state": state,
-            "questions": q_payload,
-            "enable_thinking": False,
-        }
-        try:
-            r = self._client.post(f"{self.base_url}/v1/systemone", json=payload, timeout=timeout_s)
-            if r.status_code == 503:
-                return {k: (None, 0.0, "http_503") for k in questions}
-            r.raise_for_status()
-            body = r.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            err = f"error:{exc}"
-            return {k: (None, 0.0, err) for k in questions}
-
-        answers = body.get("answers") or {}
+        answers = self.systemone_decide(state=state, questions=q_payload, timeout_s=timeout_s)
         out: dict[str, tuple[str | None, float, str]] = {}
         for name in questions:
             ans = answers.get(name) or {}

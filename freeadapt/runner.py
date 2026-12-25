@@ -31,7 +31,7 @@ from freeadapt.engine import (
     KvRoomError,
     LocalEngineClient,
 )
-from freeadapt.overlays import HookEngine, IngressRouter, Overlay
+from freeadapt.overlays import HookEngine, IngressRouter, Overlay, RouteDecision
 from freeadapt.sandbox import BwrapBashSandbox
 
 DEFAULT_HARNESSES_DIR = Path(__file__).resolve().parent.parent / "harnesses"
@@ -96,6 +96,8 @@ class RunConfig:
     max_reasoning_chars: int = 15_000
     max_tokens: int | None = None
     deep_mode: bool = True
+    parallel_dual_lane: bool = True
+    parallel_difficulty_threshold: float = 2.1
     wsp_scale: float | None = None
     deep_wsp_scale: float | None = 0.0
     tool_wsp_scale: float | None = 0.0
@@ -174,12 +176,15 @@ class FreeAdaptRunner:
             ).resolve()
             session_dir.mkdir(parents=True, exist_ok=True)
 
-            overlay, compute_tier, route_reason = router.route_2d(
+            route_dec: RouteDecision = router.route_with_budget(
                 task,
                 self.client,
                 forced_overlay=self.config.forced_overlay,
                 forced_tier=self.config.forced_tier,
             )
+            overlay = route_dec.overlay
+            compute_tier = route_dec.compute_tier
+            route_reason = route_dec.route_reason
 
             if compute_tier == "direct" and self.config.enable_thinking is not True:
                 return self._run_direct_fast(task, overlay, route_reason, caps, session_dir, session_id)
@@ -187,7 +192,15 @@ class FreeAdaptRunner:
             if compute_tier == "deep" and self.config.deep_mode:
                 if overlay.name == "ideate_novel":
                     return run_ideate_bisociation(self, task, overlay, route_reason, caps, session_dir)
-                return run_science_dual_path(self, task, overlay, route_reason, caps, session_dir)
+                return run_science_dual_path(
+                    self,
+                    task,
+                    overlay,
+                    route_reason,
+                    caps,
+                    session_dir,
+                    difficulty_score=route_dec.difficulty_score,
+                )
 
             return self._run_single_loop(
                 task,
@@ -326,6 +339,9 @@ class FreeAdaptRunner:
         tool_choice_override: str | None = None,
         max_tokens_override: int | None = None,
         wsp_scale_override: float | None = None,
+        extra_user_message: str | None = None,
+        workspace_override: Path | None = None,
+        client_override: LocalEngineClient | None = None,
     ) -> RunResult:
         t_start = time.perf_counter()
         session_dir = session_dir.resolve()
@@ -345,11 +361,14 @@ class FreeAdaptRunner:
                 {"role": "system", "content": build_system_prompt(overlay, caps)},
                 {"role": "user", "content": task},
             ]
+            if extra_user_message:
+                messages.append({"role": "user", "content": extra_user_message})
             last_prefill_tok_s = 800.0
             peak_ctx = 0
 
+        eff_workspace = workspace_override or self.config.workspace_dir
         sandbox = BwrapBashSandbox(
-            self.config.workspace_dir,
+            eff_workspace,
             session_dir,
             overlay_bin_dir=overlay.bin_dir,
             allow_network=self.config.allow_network,
@@ -390,10 +409,14 @@ class FreeAdaptRunner:
         total_in = 0
         total_cached = 0
         total_out = 0
+        total_tool_calls = 0
+        tool_nudges = 0
+        force_tool_next_turn = False
         turn_metrics: list[dict[str, Any]] = []
         reasoning_by_turn: dict[str, str] = {}
         final_answer = ""
         completed = False
+        budget_exhausted = False
 
         def _on_progress(prog: dict[str, Any]) -> None:
             if not self.config.progress_stderr:
@@ -420,15 +443,32 @@ class FreeAdaptRunner:
             if guard_actions:
                 ctx_mgr.save(messages)
 
+            turn_r_cap = eff_max_r_chars
+            if compute_tier == "tool" and total_tool_calls == 0:
+                turn_r_cap = min(eff_max_r_chars, 8_000)
             breaker = (
-                CoTCircuitBreaker(CoTBreakerConfig(enabled=True, max_reasoning_chars=eff_max_r_chars))
+                CoTCircuitBreaker(CoTBreakerConfig(enabled=True, max_reasoning_chars=turn_r_cap))
                 if self.config.cot_breaker
                 else None
             )
             turn_max_tok = max_tokens_override
             if max_tokens_override is not None and max_tokens_override > 0 and turn > 1:
                 remaining_tok = max_tokens_override - total_out
-                turn_max_tok = max(3072, remaining_tok) if remaining_tok > 0 else 3072
+                if remaining_tok < 1024:
+                    budget_exhausted = True
+                    break
+                turn_max_tok = max(1536, min(3072, remaining_tok))
+            elif turn_max_tok is None and caps.kind == "ignis" and compute_tier == "tool":
+                turn_max_tok = 4096
+
+            turn_tool_choice = tool_choice_override or "auto"
+            turn_enable_think: bool | None = None
+            if force_tool_next_turn:
+                force_tool_next_turn = False
+                if caps.kind == "ignis":
+                    turn_tool_choice = "required"
+                    turn_enable_think = False
+                    turn_max_tok = min(turn_max_tok or 3072, 3072)
 
             turn_res = self._call_model_with_kv_recovery(
                 messages,
@@ -437,12 +477,14 @@ class FreeAdaptRunner:
                 session_id=session_id,
                 pinned_effort=pinned_effort,
                 pinned_date=pinned_date,
-                tool_choice=tool_choice_override or "auto",
+                tool_choice=turn_tool_choice,
+                enable_thinking_override=turn_enable_think,
                 temperature_override=temperature_override,
                 max_tokens_override=turn_max_tok,
                 wsp_scale_override=eff_wsp_scale,
                 on_progress=_on_progress if self.config.progress_stderr else None,
                 cot_breaker=breaker,
+                client_override=client_override,
             )
 
             total_in += turn_res.prompt_tokens
@@ -477,8 +519,10 @@ class FreeAdaptRunner:
                 tm_entry["wsp_scale"] = eff_wsp_scale
             turn_metrics.append(tm_entry)
 
-            # If CoT circuit-breaker or max_tokens length cap stopped a runaway <think> before any answer/tool call,
-            # synthesize a clean final reply immediately without extra CoT.
+            # If CoT circuit-breaker or max_tokens length cap stopped a runaway <think> before any answer/tool call:
+            # - On a tool-enabled task with remaining turns and 0 tool calls so far, nudge the model to call `bash`
+            #   on the next turn instead of terminating with tool_choice="none".
+            # - Otherwise, synthesize a clean final reply immediately without extra CoT.
             if (
                 (turn_res.cot_breaker_reason or turn_res.finish_reason == "length")
                 and not turn_res.content
@@ -488,6 +532,28 @@ class FreeAdaptRunner:
                 if turn_res.reasoning_content:
                     reasoning_by_turn[str(turn)] = turn_res.reasoning_content
                 tail_note = turn_res.reasoning_content[-2000:].strip()
+                can_nudge_tool = (
+                    turn < eff_max_turns
+                    and tool_choice_override != "none"
+                    and total_tool_calls == 0
+                    and tool_nudges < 2
+                    and (compute_tier == "tool" or overlay.name in ("python_verify", "csv_audit", "general_reason"))
+                    and not stop_tag.startswith("answer_converged(")
+                )
+                if can_nudge_tool:
+                    tool_nudges += 1
+                    force_tool_next_turn = True
+                    tm_entry["breaker_action"] = "nudge_tool"
+                    plan_tail = turn_res.reasoning_content[-2500:].strip()
+                    nudge_msg = (
+                        f"[harness] Thinking stopped early ({stop_tag}) before any tool call. "
+                        "Thinking is disabled for this turn and a `bash` call is required: immediately execute a `bash` command "
+                        "to write the required file (e.g. `cat <<'EOF' > /workspace/solution.py`) or run your verification script now.\n\n"
+                        f"Your design notes:\n{plan_tail}"
+                    )
+                    messages.append({"role": "user", "content": nudge_msg})
+                    ctx_mgr.save(messages)
+                    continue
                 conv_match = re.match(r"^answer_converged\(([A-D])\)$", stop_tag)
                 if conv_match:
                     conv_opt = conv_match.group(1)
@@ -514,6 +580,8 @@ class FreeAdaptRunner:
                     tool_choice="none",
                     enable_thinking_override=False if caps.kind == "ignis" else None,
                     temperature_override=0.2,
+                    wsp_scale_override=eff_wsp_scale,
+                    client_override=client_override,
                 )
                 total_in += synth.prompt_tokens
                 total_cached += synth.cached_tokens
@@ -569,6 +637,7 @@ class FreeAdaptRunner:
 
             tool_outputs: list[tuple[dict[str, Any], str]] = []
             loop_notice: str | None = None
+            total_tool_calls += len(turn_res.tool_calls)
             for tc in turn_res.tool_calls:
                 fn = tc.get("function") or {}
                 name = fn.get("name")
@@ -656,12 +725,15 @@ class FreeAdaptRunner:
 
             ctx_mgr.save(messages)
 
-        # If max_turns expired during tool execution, run one KV-preserving final synthesis turn.
+        # If max_turns or cumulative token budget expired during tool execution, run one KV-preserving final synthesis turn.
         if not completed:
+            stop_reason_note = (
+                "token budget reached" if budget_exhausted else "max_turns reached"
+            )
             messages.append(
                 {
                     "role": "user",
-                    "content": "[harness] max_turns reached. Provide your concise final answer now without calling bash.",
+                    "content": f"[harness] {stop_reason_note}. Provide your concise final answer now without calling bash.",
                 }
             )
             ctx_mgr.save(messages)
@@ -677,6 +749,7 @@ class FreeAdaptRunner:
                 max_tokens_override=1024,
                 wsp_scale_override=eff_wsp_scale,
                 on_progress=_on_progress if self.config.progress_stderr else None,
+                client_override=client_override,
             )
             total_in += synth.prompt_tokens
             total_cached += synth.cached_tokens
@@ -784,7 +857,9 @@ class FreeAdaptRunner:
         temperature_override: float | None = None,
         max_tokens_override: int | None = None,
         wsp_scale_override: float | None = None,
+        client_override: LocalEngineClient | None = None,
     ) -> ChatTurnResult:
+        eff_client = client_override or self.client
         payload: dict[str, Any] = {
             "messages": messages,
             "tools": [BASH_TOOL_SCHEMA],
@@ -807,7 +882,7 @@ class FreeAdaptRunner:
             payload["top_k"] = self.config.top_k
 
         try:
-            return self.client.stream_chat(
+            return eff_client.stream_chat(
                 payload,
                 session_id=session_id,
                 pinned_effort=pinned_effort,
@@ -821,7 +896,7 @@ class FreeAdaptRunner:
             messages[:] = compacted
             ctx_mgr.save(messages)
             payload["messages"] = messages
-            return self.client.stream_chat(
+            return eff_client.stream_chat(
                 payload,
                 session_id=session_id,
                 pinned_effort=pinned_effort,
@@ -844,6 +919,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-cot-breaker", action="store_true", help="Disable streaming CoT circuit-breaker")
     parser.add_argument("--max-reasoning-chars", type=int, default=15_000)
     parser.add_argument("--no-deep", action="store_true", help="Disable dual-path/bisociation deep orchestration")
+    parser.add_argument("--no-parallel-lanes", action="store_true", help="Disable concurrent dual-lane search on Ignis")
+    parser.add_argument("--parallel-threshold", type=float, default=2.1, help="Difficulty score threshold for parallel dual-lane search")
     parser.add_argument("--wsp-scale", type=float, default=None, help="Per-request Ignis WSP adapter scale override")
     parser.add_argument("--deep-wsp-scale", type=float, default=0.0, help="Per-request Ignis WSP scale for deep tier (default 0.0)")
     parser.add_argument("--tool-wsp-scale", type=float, default=0.0, help="Per-request Ignis WSP scale for tool tier (default 0.0)")
@@ -864,6 +941,8 @@ def main(argv: list[str] | None = None) -> int:
         cot_breaker=not args.no_cot_breaker,
         max_reasoning_chars=args.max_reasoning_chars,
         deep_mode=not args.no_deep,
+        parallel_dual_lane=not args.no_parallel_lanes,
+        parallel_difficulty_threshold=args.parallel_threshold,
         wsp_scale=args.wsp_scale,
         deep_wsp_scale=args.deep_wsp_scale,
         tool_wsp_scale=args.tool_wsp_scale,
