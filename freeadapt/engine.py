@@ -44,6 +44,7 @@ class EngineCapabilities:
     preserves_reasoning_in_template: bool = False
     supports_wsp_scale: bool = False
     wsp_default_scale: float | None = None
+    wsp_adapters: tuple[str, ...] = ()
     raw_health: dict[str, Any] = field(default_factory=dict)
     raw_model: dict[str, Any] = field(default_factory=dict)
 
@@ -274,11 +275,15 @@ def sanitize_chat_payload(
             req.pop("wsp_scale", None)
         else:
             req["wsp_scale"] = float(req["wsp_scale"])
+        adapter = req.get("wsp_adapter")
+        if not adapter or not isinstance(adapter, str) or adapter not in caps.wsp_adapters:
+            req.pop("wsp_adapter", None)
         req.setdefault("class", lane_class)
     elif caps.kind == "basalt":
         req.pop("class", None)
         req.pop("current_date", None)
         req.pop("wsp_scale", None)
+        req.pop("wsp_adapter", None)
         if not caps.supports_reasoning_effort:
             req.pop("reasoning_effort", None)
         elif pinned_effort and "reasoning_effort" not in req and req.get("enable_thinking") is not False:
@@ -396,6 +401,12 @@ class LocalEngineClient:
             lanes = max(1, int(chosen.get("decode_lanes") or 1))
             wsp_raw = chosen.get("wsp_default_scale")
             wsp_default = float(wsp_raw) if isinstance(wsp_raw, (int, float)) else None
+            wsp_ad_raw = chosen.get("wsp_adapters")
+            wsp_adapters = (
+                tuple(str(x) for x in wsp_ad_raw if isinstance(x, str) and x.strip())
+                if isinstance(wsp_ad_raw, list)
+                else ()
+            )
             caps = EngineCapabilities(
                 kind="ignis",
                 base_url=self.base_url,
@@ -411,6 +422,7 @@ class LocalEngineClient:
                 preserves_reasoning_in_template=False,
                 supports_wsp_scale=wsp_default is not None,
                 wsp_default_scale=wsp_default,
+                wsp_adapters=wsp_adapters,
                 raw_health=health,
                 raw_model=chosen,
             )

@@ -30,3 +30,12 @@ benchmarks/runs/*
 .DS_Store
 .vscode/
 .idea/
+
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json
+
+# Local on-policy training rollouts/pairs (keep reproducible scripts & summary)
+training/data/*.jsonl
+training/data/prompts.json

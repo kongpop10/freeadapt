@@ -99,8 +99,10 @@ class RunConfig:
     parallel_dual_lane: bool = True
     parallel_difficulty_threshold: float = 2.1
     wsp_scale: float | None = None
+    wsp_adapter: str | None = None
     deep_wsp_scale: float | None = 0.0
     tool_wsp_scale: float | None = 0.0
+    auto_reason_sharp_scale: float = 2.0
 
 
 @dataclass(slots=True)
@@ -215,18 +217,42 @@ class FreeAdaptRunner:
             if self._owns_client:
                 self.client.close()
 
-    def _resolve_wsp_scale(self, compute_tier: str, override: float | None = None) -> float | None:
-        if override is not None:
-            return override
+    def _resolve_wsp(
+        self,
+        compute_tier: str,
+        caps: EngineCapabilities | None = None,
+        scale_override: float | None = None,
+        adapter_override: str | None = None,
+    ) -> tuple[float | None, str | None]:
+        """Resolve (wsp_scale, wsp_adapter). Auto-uses 'reason_sharp' at 2.0 on deep/tool
+        when Ignis advertises it and caller did not pin wsp_scale/wsp_adapter."""
+        adapters = caps.wsp_adapters if caps is not None else ()
+        explicit_adapter = adapter_override or self.config.wsp_adapter
+        if scale_override is not None:
+            return scale_override, explicit_adapter if explicit_adapter in adapters else None
         if self.config.wsp_scale is not None:
-            return self.config.wsp_scale
-        if compute_tier == "deep":
-            return self.config.deep_wsp_scale
-        if compute_tier == "tool":
-            return self.config.tool_wsp_scale
+            return self.config.wsp_scale, explicit_adapter if explicit_adapter in adapters else None
         if compute_tier == "direct":
-            return 0.0
-        return None
+            return 0.0, None
+        if explicit_adapter:
+            if explicit_adapter in adapters:
+                scale = (
+                    self.config.auto_reason_sharp_scale
+                    if explicit_adapter == "reason_sharp"
+                    else None
+                )
+                return scale, explicit_adapter
+            return 0.0, None
+        if compute_tier in ("deep", "tool") and "reason_sharp" in adapters:
+            return self.config.auto_reason_sharp_scale, "reason_sharp"
+        if compute_tier == "deep":
+            return self.config.deep_wsp_scale, None
+        if compute_tier == "tool":
+            return self.config.tool_wsp_scale, None
+        return None, None
+
+    def _resolve_wsp_scale(self, compute_tier: str, override: float | None = None) -> float | None:
+        return self._resolve_wsp(compute_tier, None, scale_override=override)[0]
 
     def _run_direct_fast(
         self,
@@ -390,7 +416,7 @@ class FreeAdaptRunner:
             if max_reasoning_chars_override is not None
             else self.config.max_reasoning_chars
         )
-        eff_wsp_scale = self._resolve_wsp_scale(compute_tier, wsp_scale_override)
+        eff_wsp_scale, eff_wsp_adapter = self._resolve_wsp(compute_tier, caps, scale_override=wsp_scale_override)
 
         ctx_mgr.save(messages)
         ctx_mgr.write_meta(
@@ -482,6 +508,7 @@ class FreeAdaptRunner:
                 temperature_override=temperature_override,
                 max_tokens_override=turn_max_tok,
                 wsp_scale_override=eff_wsp_scale,
+                wsp_adapter_override=eff_wsp_adapter,
                 on_progress=_on_progress if self.config.progress_stderr else None,
                 cot_breaker=breaker,
                 client_override=client_override,
@@ -517,6 +544,8 @@ class FreeAdaptRunner:
                 tm_entry["cot_breaker_reason"] = turn_res.cot_breaker_reason
             if eff_wsp_scale is not None and caps.supports_wsp_scale:
                 tm_entry["wsp_scale"] = eff_wsp_scale
+            if eff_wsp_adapter and eff_wsp_adapter in caps.wsp_adapters:
+                tm_entry["wsp_adapter"] = eff_wsp_adapter
             turn_metrics.append(tm_entry)
 
             # If CoT circuit-breaker or max_tokens length cap stopped a runaway <think> before any answer/tool call:
@@ -581,6 +610,7 @@ class FreeAdaptRunner:
                     enable_thinking_override=False if caps.kind == "ignis" else None,
                     temperature_override=0.2,
                     wsp_scale_override=eff_wsp_scale,
+                    wsp_adapter_override=eff_wsp_adapter,
                     client_override=client_override,
                 )
                 total_in += synth.prompt_tokens
@@ -748,6 +778,7 @@ class FreeAdaptRunner:
                 enable_thinking_override=False,
                 max_tokens_override=1024,
                 wsp_scale_override=eff_wsp_scale,
+                wsp_adapter_override=eff_wsp_adapter,
                 on_progress=_on_progress if self.config.progress_stderr else None,
                 client_override=client_override,
             )
@@ -857,6 +888,7 @@ class FreeAdaptRunner:
         temperature_override: float | None = None,
         max_tokens_override: int | None = None,
         wsp_scale_override: float | None = None,
+        wsp_adapter_override: str | None = None,
         client_override: LocalEngineClient | None = None,
     ) -> ChatTurnResult:
         eff_client = client_override or self.client
@@ -870,6 +902,8 @@ class FreeAdaptRunner:
             payload["max_tokens"] = eff_max_tok
         if wsp_scale_override is not None and caps.supports_wsp_scale:
             payload["wsp_scale"] = wsp_scale_override
+        if wsp_adapter_override and wsp_adapter_override in caps.wsp_adapters:
+            payload["wsp_adapter"] = wsp_adapter_override
         eff_think = enable_thinking_override if enable_thinking_override is not None else self.config.enable_thinking
         if eff_think is not None:
             payload["enable_thinking"] = eff_think
@@ -922,6 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-parallel-lanes", action="store_true", help="Disable concurrent dual-lane search on Ignis")
     parser.add_argument("--parallel-threshold", type=float, default=2.1, help="Difficulty score threshold for parallel dual-lane search")
     parser.add_argument("--wsp-scale", type=float, default=None, help="Per-request Ignis WSP adapter scale override")
+    parser.add_argument("--wsp-adapter", default=None, help="Per-request Ignis WSP named adapter slot (e.g. reason_sharp, default)")
     parser.add_argument("--deep-wsp-scale", type=float, default=0.0, help="Per-request Ignis WSP scale for deep tier (default 0.0)")
     parser.add_argument("--tool-wsp-scale", type=float, default=0.0, help="Per-request Ignis WSP scale for tool tier (default 0.0)")
     parser.add_argument("--effort", default="medium")
@@ -944,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
         parallel_dual_lane=not args.no_parallel_lanes,
         parallel_difficulty_threshold=args.parallel_threshold,
         wsp_scale=args.wsp_scale,
+        wsp_adapter=args.wsp_adapter,
         deep_wsp_scale=args.deep_wsp_scale,
         tool_wsp_scale=args.tool_wsp_scale,
     )

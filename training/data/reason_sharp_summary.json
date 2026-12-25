@@ -1,0 +1,43 @@
+{
+  "total_rollouts": 80,
+  "total_pairs": 76,
+  "accuracy_pairs": 42,
+  "efficiency_pairs": 34,
+  "by_cat": {
+    "anchor_code": {
+      "n": 25,
+      "accuracy": 16,
+      "efficiency": 9,
+      "mean_chosen": 274.4,
+      "mean_rejected": 474.4
+    },
+    "anchor_if": {
+      "n": 20,
+      "accuracy": 14,
+      "efficiency": 6,
+      "mean_chosen": 258.6,
+      "mean_rejected": 484.2
+    },
+    "math_hard": {
+      "n": 11,
+      "accuracy": 3,
+      "efficiency": 8,
+      "mean_chosen": 665.0,
+      "mean_rejected": 1115.5
+    },
+    "science_hard": {
+      "n": 12,
+      "accuracy": 7,
+      "efficiency": 5,
+      "mean_chosen": 1223.6,
+      "mean_rejected": 1485.9
+    },
+    "tool_reason": {
+      "n": 8,
+      "accuracy": 2,
+      "efficiency": 6,
+      "mean_chosen": 832.5,
+      "mean_rejected": 1248.5
+    }
+  }
+}

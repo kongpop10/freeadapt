@@ -1404,3 +1404,160 @@ def test_executable_ideate_evolution_loop(tmp_path: Path) -> None:
     assert traj_rb["deep_meta"]["repaired"] is True
     assert traj_rb["deep_meta"]["rolled_back"] is True
     assert (ws_rb / "solution.py").read_text(encoding="utf-8").strip() == "OK = 1"
+
+
+def test_reason_sharp_collector_zero_leakage_and_pairing(tmp_path: Path) -> None:
+    import ast
+
+    from training.collect_reason_sharp_pairs import (
+        DEFAULT_GPQA_CSV,
+        DEFAULT_MATH500_PATH,
+        build_prompt_pool,
+        get_excluded_gpqa_ids,
+        grade_math_answer,
+        select_best_pair,
+    )
+    from training.eval_wsp_adapter import compare_runs
+
+    # 1. Exact boxed & SymPy grading
+    assert grade_math_answer(r"Therefore the value is $\boxed{\frac{3}{4}}$.", r"\frac{6}{8}") is True
+    assert grade_math_answer(r"Final: \boxed{0.75}", r"\frac{3}{4}") is True
+    assert grade_math_answer(r"\boxed{\frac{\sqrt{2}}{2}}", r"\frac{1}{\sqrt{2}}") is True
+    assert grade_math_answer(r"\boxed{41}", "42") is False
+
+    # 2. Correctness-first pairing & bloat-only efficiency threshold
+    rec_acc = {
+        "id": "p1",
+        "cat": "math_hard",
+        "mode": "direct",
+        "prompt": "Find x.",
+        "samples": [
+            {"pass": True, "think_text": "short clean derivation", "think_len": 120},
+            {"pass": False, "think_text": "long wrong spiral", "think_len": 900},
+            {"pass": False, "think_text": "short wrong", "think_len": 200},
+        ],
+    }
+    p_acc = select_best_pair(rec_acc)
+    assert p_acc is not None and p_acc["pair_kind"] == "accuracy"
+    assert p_acc["chosen_len"] == 120 and p_acc["rejected_len"] == 900
+
+    # All-pass with small length gap must NOT produce a pair (anti-collapse)
+    rec_tight = {
+        "id": "p2",
+        "cat": "math_hard",
+        "mode": "direct",
+        "prompt": "Find y.",
+        "samples": [
+            {"pass": True, "think_text": "good A", "think_len": 200},
+            {"pass": True, "think_text": "good B", "think_len": 280},
+        ],
+    }
+    assert select_best_pair(rec_tight) is None
+
+    # All-pass with >=1.5x AND +150 tok bloat produces efficiency pair
+    rec_bloat = {
+        "id": "p3",
+        "cat": "science_hard",
+        "mode": "direct",
+        "prompt": "Find z.",
+        "samples": [
+            {"pass": True, "think_text": "concise", "think_len": 200},
+            {"pass": True, "think_text": "bloated", "think_len": 520},
+        ],
+    }
+    p_eff = select_best_pair(rec_bloat)
+    assert p_eff is not None and p_eff["pair_kind"] == "efficiency" and p_eff["rejected_len"] == 520
+
+    # 3. Zero leakage against eval_general.py & gpqa_n15 (when local datasets present)
+    if DEFAULT_MATH500_PATH.is_file() and DEFAULT_GPQA_CSV.is_file():
+        excluded = get_excluded_gpqa_ids(DEFAULT_GPQA_CSV)
+        assert len(excluded) == 25  # 15 gpqa_n15 + 10 eval_general held-out
+        pool = build_prompt_pool(n_math=8, n_science=8, n_tool_math=4, n_tool_science=4)
+        assert len(pool) == 24
+        gpqa_used = {p["meta"]["gpqa_id"] for p in pool if "gpqa_id" in p.get("meta", {})}
+        assert gpqa_used.isdisjoint(excluded)
+
+    # 4. Eval comparator McNemar + GO/NO-GO verdict
+    bdir, cdir = tmp_path / "base", tmp_path / "cand"
+    bdir.mkdir()
+    cdir.mkdir()
+    (bdir / "freeadapt.jsonl").write_text(
+        json.dumps({"task_id": "t1", "track": "G1", "passed": False, "wall_s": 20.0, "completion_tokens": 500}) + "\n"
+        + json.dumps({"task_id": "t2", "track": "G1", "passed": True, "wall_s": 20.0, "completion_tokens": 400}) + "\n",
+        encoding="utf-8",
+    )
+    (cdir / "freeadapt.jsonl").write_text(
+        json.dumps({"task_id": "t1", "track": "G1", "passed": True, "wall_s": 12.0, "completion_tokens": 250}) + "\n"
+        + json.dumps({"task_id": "t2", "track": "G1", "passed": True, "wall_s": 13.0, "completion_tokens": 250}) + "\n",
+        encoding="utf-8",
+    )
+    cmp_rep = compare_runs(bdir, cdir)
+    assert cmp_rep["base_pass"] == 1 and cmp_rep["cand_pass"] == 2
+    assert cmp_rep["verdict"].startswith("GO")
+
+    # 5. Colab notebook JSON + Python AST validity
+    nb_path = Path(__file__).resolve().parent.parent / "training" / "colab_train_reason_sharp.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 6
+    for cell in code_cells:
+        src = "\n".join(ln for ln in "".join(cell["source"]).splitlines() if not ln.lstrip().startswith("!"))
+        ast.parse(src)
+
+
+def test_wsp_adapter_multislot_discovery_and_routing(tmp_path: Path) -> None:
+    from freeadapt.engine import sanitize_chat_payload
+
+    caps_multi = EngineCapabilities(
+        kind="ignis",
+        base_url="http://127.0.0.1:8080",
+        model_id="daisyrose-heretic-v2-27b-ignis-16g",
+        supports_wsp_scale=True,
+        wsp_default_scale=2.5,
+        wsp_adapters=("default", "reason_sharp"),
+    )
+    caps_single = EngineCapabilities(
+        kind="ignis",
+        base_url="http://127.0.0.1:8080",
+        model_id="daisyrose-heretic-v2-27b-ignis-16g",
+        supports_wsp_scale=True,
+        wsp_default_scale=2.5,
+        wsp_adapters=("default",),
+    )
+    caps_basalt = EngineCapabilities(
+        kind="basalt",
+        base_url="http://127.0.0.1:8080",
+        model_id="muse-glimmer-1.5-30b-unbound",
+    )
+
+    # 1. Payload normalization preserves valid adapter on Ignis, strips unknown or on Basalt.
+    req_ok = sanitize_chat_payload(
+        {"messages": [{"role": "user", "content": "hi"}], "wsp_scale": 2.0, "wsp_adapter": "reason_sharp"},
+        caps_multi,
+    )
+    assert req_ok["wsp_scale"] == 2.0 and req_ok["wsp_adapter"] == "reason_sharp"
+
+    req_unknown = sanitize_chat_payload(
+        {"messages": [{"role": "user", "content": "hi"}], "wsp_scale": 2.0, "wsp_adapter": "missing"},
+        caps_multi,
+    )
+    assert "wsp_adapter" not in req_unknown
+
+    req_basalt = sanitize_chat_payload(
+        {"messages": [{"role": "user", "content": "hi"}], "wsp_scale": 2.0, "wsp_adapter": "reason_sharp"},
+        caps_basalt,
+    )
+    assert "wsp_scale" not in req_basalt and "wsp_adapter" not in req_basalt
+
+    # 2. Runner auto-uses reason_sharp at 2.0 on deep/tool when advertised, else falls back to 0.0.
+    r_auto = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path))
+    assert r_auto._resolve_wsp("deep", caps_multi) == (2.0, "reason_sharp")
+    assert r_auto._resolve_wsp("tool", caps_multi) == (2.0, "reason_sharp")
+    assert r_auto._resolve_wsp("direct", caps_multi) == (0.0, None)
+    assert r_auto._resolve_wsp("deep", caps_single) == (0.0, None)
+    assert r_auto._resolve_wsp("tool", caps_single) == (0.0, None)
+
+    # 3. Explicit wsp_scale=0.0 override disables adapter cleanly (for A/B baselines).
+    r_zero = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path, wsp_scale=0.0))
+    assert r_zero._resolve_wsp("deep", caps_multi) == (0.0, None)
+    assert r_zero._resolve_wsp("tool", caps_multi) == (0.0, None)
