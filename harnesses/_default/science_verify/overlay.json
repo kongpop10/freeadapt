@@ -1,6 +1,6 @@
 {
   "name": "science_verify",
-  "description": "Graduate-level physics, astrophysics, biology, genetics, or theoretical math/science reasoning (especially quantitative or conceptual multiple-choice problems). Do NOT choose for chemistry, organic reactions, stereochemistry, NMR/IR spectroscopy, or chemical equilibrium (choose chemistry_verify instead). Do NOT choose for workspace Python bugfixes, CSV audits, simple factual trivia, or pure format/word-count tasks.",
+  "description": "Graduate-level physics, astrophysics, quantum mechanics, electromagnetism, relativity, biology, or genetics multiple-choice (A/B/C/D) questions. Do NOT choose for chemistry, organic reactions, stereochemistry, NMR/IR spectroscopy, or chemical equilibrium (choose chemistry_verify instead). Do NOT choose for non-MCQ math/combinatorics/number-theory problems (choose general_reason), workspace Python bugfixes, CSV audits, simple factual trivia, or pure format/word-count tasks.",
   "keywords": [
     "hamiltonian",
     "quantum",

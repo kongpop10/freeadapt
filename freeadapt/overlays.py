@@ -13,7 +13,22 @@ from freeadapt.sandbox import BwrapBashSandbox, ExecResult
 
 MAX_OVERLAY_CHARS = 4_800  # ~1,200 tokens hard ceiling per 2607.08938v1 + Freehand balance.
 VALID_COMPUTE_TIERS = ("direct", "tool", "deep")
-DEEP_OVERLAYS = frozenset({"science_verify", "chemistry_verify", "ideate_novel"})
+DEEP_OVERLAYS = frozenset({"general_reason", "science_verify", "chemistry_verify", "ideate_novel"})
+
+DIFFICULTY_CRITERIA: list[str] = [
+    "1: trivial single-fact lookup or one-step arithmetic",
+    "2: standard multi-step calculation, script, or routine bugfix",
+    "3: hard problem needing symbolic, algorithmic, or invariant verification",
+    "4: olympiad/research-grade problem needing orthogonal multi-angle reasoning or novel synthesis",
+]
+
+
+@dataclass(slots=True)
+class RouteDecision:
+    overlay: Overlay
+    compute_tier: str
+    route_reason: str
+    difficulty_score: float | None = None
 
 TIER_CRITERIA: dict[str, str] = {
     "direct": (
@@ -139,15 +154,15 @@ class IngressRouter:
             return "deep"
         return "tool"
 
-    def route_2d(
+    def route_with_budget(
         self,
         task: str,
         client: LocalEngineClient,
         *,
         forced_overlay: str | None = None,
         forced_tier: str | None = None,
-    ) -> tuple[Overlay, str, str]:
-        """Route a task to (overlay, compute_tier, route_reason) in a single 0-VRAM call."""
+    ) -> RouteDecision:
+        """Route a task to (overlay, compute_tier, difficulty_score, route_reason) in one 0-decode call."""
         caps = client.discover()
         overlays = discover_overlays(self.harnesses_dir, caps.model_id)
 
@@ -159,42 +174,118 @@ class IngressRouter:
                 raise KeyError(f"Requested overlay {forced_overlay!r} not found in {sorted(overlays)}")
             ov = overlays[forced_overlay]
             tier = forced_tier or self._rule_tier(task, ov.name)
-            return ov, tier, f"forced:{forced_overlay}|tier:{tier}"
+            diff_score: float | None = None
+            diff_tag = ""
+            if caps.supports_systemone and hasattr(client, "decide_score") and tier == "deep":
+                s_val, _s_conf, s_reason = client.decide_score(
+                    state=task[:2000],
+                    instructions="Rate the reasoning difficulty of this problem.",
+                    criteria=DIFFICULTY_CRITERIA,
+                )
+                if s_val is not None:
+                    diff_score = s_val
+                    diff_tag = f"|diff:{s_val:.2f}"
+                elif s_reason != "unsupported":
+                    diff_tag = f"|diff_err:{s_reason}"
+            return RouteDecision(
+                overlay=ov,
+                compute_tier=tier,
+                route_reason=f"forced:{forced_overlay}|tier:{tier}{diff_tag}",
+                difficulty_score=diff_score,
+            )
 
         if len(overlays) <= 1:
             tier = forced_tier or "tool"
-            return OPEN_OVERLAY, tier, f"only_open|tier:{tier}"
+            return RouteDecision(
+                overlay=OPEN_OVERLAY,
+                compute_tier=tier,
+                route_reason=f"only_open|tier:{tier}",
+                difficulty_score=None,
+            )
 
-        # Primary 0-VRAM 2D router on Ignis via a single batched POST /v1/systemone call.
+        # Primary 0-VRAM 2D+difficulty router on Ignis via a single batched POST /v1/systemone call.
         if caps.supports_systemone:
             criteria = {name: ov.description for name, ov in overlays.items()}
-            questions: dict[str, tuple[str, dict[str, str]]] = {
-                "route": (
-                    "Choose the single best harness overlay for this task. "
-                    "Choose 'open' if the task is general or does not clearly match a specialized cluster.",
-                    criteria,
+            diff_score = None
+            if hasattr(client, "systemone_decide"):
+                q_spec: dict[str, dict[str, Any]] = {
+                    "route": {
+                        "type": "choice",
+                        "instructions": (
+                            "Choose the single best harness overlay for this task. "
+                            "Choose 'open' if the task is general or does not clearly match a specialized cluster."
+                        ),
+                        "criteria": criteria,
+                    },
+                    "difficulty": {
+                        "type": "score",
+                        "instructions": "Rate the reasoning difficulty of this problem.",
+                        "criteria": DIFFICULTY_CRITERIA,
+                    },
+                }
+                if forced_tier is None:
+                    q_spec["tier"] = {
+                        "type": "choice",
+                        "instructions": (
+                            "Choose the compute tier for this task. "
+                            "Only choose 'direct' for trivial single-fact lookups needing zero reasoning or tools."
+                        ),
+                        "criteria": TIER_CRITERIA,
+                    }
+                raw = client.systemone_decide(state=task[:2000], questions=q_spec)
+
+                def _parse_choice(ans: dict[str, Any]) -> tuple[str | None, float, str]:
+                    if ans.get("type") == "error":
+                        return None, 0.0, str(ans.get("code") or "systemone_error")
+                    ch = ans.get("choice")
+                    probs = ans.get("probabilities") or {}
+                    cf = ans.get("confidence")
+                    if cf is None and isinstance(probs, dict) and probs:
+                        cf = max(float(v) for v in probs.values())
+                    return (str(ch) if ch is not None else None), float(cf or 0.0), "ok"
+
+                choice, conf, reason = _parse_choice(raw.get("route") or {})
+                t_choice, t_conf, t_reason = (
+                    _parse_choice(raw.get("tier") or {}) if "tier" in raw else (None, 0.0, "forced")
                 )
-            }
-            if forced_tier is None:
-                questions["tier"] = (
-                    "Choose the compute tier for this task. "
-                    "Only choose 'direct' for trivial single-fact lookups needing zero reasoning or tools.",
-                    TIER_CRITERIA,
-                )
-            results = client.systemone_multi_choice(state=task[:2000], questions=questions)
-            choice, conf, reason = results["route"]
+                d_ans = raw.get("difficulty") or {}
+                if d_ans.get("type") != "error" and d_ans.get("score") is not None:
+                    diff_score = float(d_ans["score"])
+            else:
+                questions: dict[str, tuple[str, dict[str, str]]] = {
+                    "route": (
+                        "Choose the single best harness overlay for this task. "
+                        "Choose 'open' if the task is general or does not clearly match a specialized cluster.",
+                        criteria,
+                    )
+                }
+                if forced_tier is None:
+                    questions["tier"] = (
+                        "Choose the compute tier for this task. "
+                        "Only choose 'direct' for trivial single-fact lookups needing zero reasoning or tools.",
+                        TIER_CRITERIA,
+                    )
+                results = client.systemone_multi_choice(state=task[:2000], questions=questions)
+                choice, conf, reason = results["route"]
+                t_choice, t_conf, t_reason = results.get("tier", (None, 0.0, "forced"))
+
             if choice in overlays and conf >= self.min_confidence:
                 ov = overlays[choice]
                 ov_reason = f"systemone:{choice}({conf:.2f})"
+            elif choice in DEEP_OVERLAYS and choice in overlays and conf >= 0.45 and _MCQ_OPTION_RE.search(task):
+                ov = overlays[choice]
+                ov_reason = f"systemone_mcq:{choice}({conf:.2f})"
             else:
                 ov, fb_reason = self._rule_route(task, overlays)
+                if _MCQ_OPTION_RE.search(task) and ov.name not in DEEP_OVERLAYS and "science_verify" in overlays:
+                    ov = overlays["science_verify"]
+                    fb_reason = f"{fb_reason}->mcq_science_verify"
                 ov_reason = f"systemone_fallback({reason},{choice},{conf:.2f})->{fb_reason}"
 
             if forced_tier is not None:
                 tier = forced_tier
                 tier_reason = f"forced_tier:{tier}"
             else:
-                t_choice, t_conf, t_reason = results["tier"]
                 if ov.name in DEEP_OVERLAYS:
                     tier = "deep"
                     tier_reason = f"overlay_deep({t_choice},{t_conf:.2f})"
@@ -202,19 +293,34 @@ class IngressRouter:
                     t_choice == "direct"
                     and t_conf >= _DIRECT_CONF_THRESHOLD
                     and self._direct_allowed(task, ov.name)
+                    and (diff_score is None or diff_score < 1.0)
                 ):
                     tier = "direct"
                     tier_reason = f"systemone_tier:direct({t_conf:.2f})"
                 elif t_choice == "deep" and t_conf >= self.min_confidence and ov.name == "open":
                     tier = "deep"
                     tier_reason = f"systemone_tier:deep({t_conf:.2f})"
+                elif (
+                    ov.name == "open"
+                    and diff_score is not None
+                    and diff_score >= 2.2
+                    and not _WORKSPACE_HINT_RE.search(task)
+                ):
+                    tier = "deep"
+                    tier_reason = f"difficulty_deep({diff_score:.2f})"
                 elif t_choice in VALID_COMPUTE_TIERS and t_conf >= self.min_confidence and t_choice != "direct":
                     tier = t_choice
                     tier_reason = f"systemone_tier:{tier}({t_conf:.2f})"
                 else:
                     tier = self._rule_tier(task, ov.name)
                     tier_reason = f"tier_rule:{tier}({t_reason},{t_choice},{t_conf:.2f})"
-            return ov, tier, f"{ov_reason}|{tier_reason}"
+            diff_tag = f"|diff:{diff_score:.2f}" if diff_score is not None else ""
+            return RouteDecision(
+                overlay=ov,
+                compute_tier=tier,
+                route_reason=f"{ov_reason}|{tier_reason}{diff_tag}",
+                difficulty_score=diff_score,
+            )
 
         # Secondary 0-VRAM semantic router on Basalt via native response_format json_schema.
         if caps.supports_response_format:
@@ -234,11 +340,38 @@ class IngressRouter:
                 ov, fb_reason = self._rule_route(task, overlays)
                 ov_reason = f"json_schema_fallback({reason},{choice})->{fb_reason}"
             tier = forced_tier or self._rule_tier(task, ov.name)
-            return ov, tier, f"{ov_reason}|tier:{tier}"
+            return RouteDecision(
+                overlay=ov,
+                compute_tier=tier,
+                route_reason=f"{ov_reason}|tier:{tier}",
+                difficulty_score=None,
+            )
 
         ov, ov_reason = self._rule_route(task, overlays)
         tier = forced_tier or self._rule_tier(task, ov.name)
-        return ov, tier, f"{ov_reason}|tier:{tier}"
+        return RouteDecision(
+            overlay=ov,
+            compute_tier=tier,
+            route_reason=f"{ov_reason}|tier:{tier}",
+            difficulty_score=None,
+        )
+
+    def route_2d(
+        self,
+        task: str,
+        client: LocalEngineClient,
+        *,
+        forced_overlay: str | None = None,
+        forced_tier: str | None = None,
+    ) -> tuple[Overlay, str, str]:
+        """Route a task to (overlay, compute_tier, route_reason) in a single 0-VRAM call."""
+        dec = self.route_with_budget(
+            task,
+            client,
+            forced_overlay=forced_overlay,
+            forced_tier=forced_tier,
+        )
+        return dec.overlay, dec.compute_tier, dec.route_reason
 
     def route(
         self,

@@ -1,3 +1,4 @@
 - Avoid textbook boilerplate; separate conventional baselines from genuinely novel mechanisms.
-- Surface hidden assumptions first, then invert at least one assumption or transfer a concrete mechanism from another discipline (control theory, thermodynamics, biology, compilers, information theory).
-- Ground every proposed idea with a concrete mechanism, main failure mode, and a falsifiable verification test (use `python3 -c` for quick toy sanity checks when quantitative).
+- Surface hidden assumptions first, then invert at least one assumption or transfer a concrete mechanism from another discipline (control theory, thermodynamics, biology, compilers, information theory, queueing theory).
+- For executable policy/algorithm invention tasks: build a fast self-contained toy benchmark in `/freehand/sim_bench.py` via `bash`, pit 2-3 structurally distinct candidate mechanisms against standard baselines across diverse/adversarial regimes, mutate the strongest survivor, and write the verified winner to the requested `/workspace/*.py` file.
+- Keep `<think>` concise (<=500 tokens per turn); let simulation metrics decide instead of mental guesses.

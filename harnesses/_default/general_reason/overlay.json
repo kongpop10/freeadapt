@@ -1,0 +1,23 @@
+{
+  "name": "general_reason",
+  "description": "Hard mathematical, logical, or algorithmic reasoning WITHOUT A/B/C/D multiple-choice options: Olympiad or competition math, number theory, combinatorics, recurrences, Markov chains, probability, graph theory, formal logic/SAT, or designing/optimizing novel algorithms from scratch. Do NOT choose for A/B/C/D physics/biology/chemistry multiple-choice questions (choose science_verify or chemistry_verify), existing workspace file bugfixes (choose python_verify), CSV audits (choose csv_audit), strict text/word-count formatting (choose constraint_verify), or pure open-ended text brainstorming (choose ideate_novel).",
+  "keywords": [
+    "olympiad",
+    "number theory",
+    "combinatorics",
+    "recurrence",
+    "diophantine",
+    "divisible",
+    "modulo",
+    "expected value",
+    "markov",
+    "graph",
+    "spanning tree",
+    "algorithm",
+    "time complexity",
+    "dynamic programming",
+    "invariant",
+    "proof",
+    "satisfiability"
+  ]
+}

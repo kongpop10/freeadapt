@@ -1089,3 +1089,318 @@ def test_chemistry_verify_sandbox_rdkit_and_invariant_audit(tmp_path: Path) -> N
     assert should_run_invariant_audit(mcq, "chemistry_verify", 1, 4600, 6144, None)[0] is False
     assert should_run_invariant_audit(mcq, "chemistry_verify", 0, 1800, 6144, None)[0] is False
     assert should_run_invariant_audit(mcq, "chemistry_verify", 0, 2300, 6144, "answer_converged(A)")[0] is False
+
+
+def test_decide_budgeter_general_reason_and_parallel_dual_lane(tmp_path: Path) -> None:
+    import threading
+    from freeadapt.deep import answers_equivalent, extract_comparable_answer
+    from freeadapt.overlays import discover_overlays
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    # 1. Exact comparable answer extraction & equivalence across integers, fractions, floats, boxed.
+    assert extract_comparable_answer("Find n.", "Done.\n\\boxed{3272}") == "3272"
+    assert extract_comparable_answer("Find p/q.", "Work...\nAnswer: 147/31") == "147/31"
+    assert answers_equivalent("147/31", "294/62") is True
+    assert answers_equivalent("3,272", "3272.0") is True
+    assert answers_equivalent("10/81", "11/81") is False
+
+    # 2. general_reason overlay discovered and z3 + networkx run offline inside bwrap.
+    overlays = discover_overlays(DEFAULT_HARNESSES_DIR, "daisyrose-heretic-v2-27b-ignis-16g")
+    assert "general_reason" in overlays
+    sb = BwrapBashSandbox(tmp_path / "ws_z3", tmp_path / "sess_z3", use_bwrap=True)
+    r_z3 = sb.run_bash("python3 -c 'import z3, networkx; s=z3.Solver(); x=z3.Int(\"x\"); s.add(x+x==14); print(s.check(), s.model()[x], len(networkx.complete_graph(4).edges()))'")
+    assert r_z3.exit_code == 0 and "sat 7 6" in r_z3.stdout
+
+    # 3. Single batched /v1/systemone call returns route + tier + difficulty_score and triggers parallel dual-lane.
+    class MockParallelClient:
+        def __init__(self, lane_answers: list[str], tourn_winner: str = "uncertain", adj_answer: str | None = None) -> None:
+            self._lock = threading.Lock()
+            self.lane_answers = list(lane_answers)
+            self.tourn_winner = tourn_winner
+            self.adj_answer = adj_answer
+            self.decide_calls = 0
+            self.chat_payloads: list[dict[str, Any]] = []
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                max_ctx=262_144,
+                decode_lanes=2,
+                supports_systemone=True,
+                supports_wsp_scale=True,
+                wsp_default_scale=2.5,
+            )
+
+        def systemone_decide(self, state: str, questions: dict[str, dict[str, Any]], **_: Any) -> dict[str, dict[str, Any]]:
+            self.decide_calls += 1
+            out: dict[str, dict[str, Any]] = {}
+            for k in questions:
+                if k == "route":
+                    out[k] = {"type": "choice", "choice": "general_reason", "confidence": 0.96}
+                elif k == "tier":
+                    out[k] = {"type": "choice", "choice": "deep", "confidence": 0.95}
+                elif k == "difficulty":
+                    out[k] = {"type": "score", "score": 2.4, "confidence": 0.8}
+                elif k in ("lane1_rigor", "lane2_rigor"):
+                    out[k] = {"type": "score", "score": 2.0, "confidence": 0.7}
+                elif k == "winner":
+                    out[k] = {"type": "choice", "choice": self.tourn_winner, "confidence": 0.6}
+            return out
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            with self._lock:
+                self.chat_payloads.append(payload)
+                msgs = payload.get("messages") or []
+                last_txt = str(msgs[-1].get("content") or "") if msgs else ""
+                if "[Lane 1:" in last_txt:
+                    ans = self.lane_answers[0]
+                elif "[Lane 2:" in last_txt:
+                    ans = self.lane_answers[1]
+                else:
+                    ans = self.adj_answer or self.lane_answers[-1]
+            return ChatTurnResult(content=ans, prompt_tokens=150, completion_tokens=40)
+
+        def close(self) -> None:
+            pass
+
+    # 3a. Parallel consensus fast-exit: shared messages[:2] prefix + 0 adjudicator turns!
+    mc_cons = MockParallelClient(["Answer: 147/31", "Answer: 294/62"])
+    res_c = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path / "ws_c", use_bwrap=False), client=mc_cons).run(
+        "Compute the exact expected hitting time."
+    )
+    assert res_c.overlay_name == "general_reason"
+    assert res_c.compute_tier == "deep"
+    assert "diff:2.40" in res_c.route_reason
+    assert len(mc_cons.chat_payloads) == 2  # No adjudicator needed on consensus
+    # Verify exact KV prefix sharing (system + task identical across Lane 1 and Lane 2).
+    assert mc_cons.chat_payloads[0]["messages"][:2] == mc_cons.chat_payloads[1]["messages"][:2]
+    traj_c = json.loads(res_c.trajectory_path.read_text(encoding="utf-8"))
+    assert traj_c["deep_meta"]["mode"] == "parallel_dual_lane"
+    assert traj_c["deep_meta"]["resolution"] == "parallel_consensus"
+
+    # 3b. Parallel disagreement -> 0-decode tournament + 1 adjudicator turn resolves to 192.
+    mc_dis = MockParallelClient(["Answer: 180", "Answer: 192"], adj_answer="Verified by Kirchhoff: Answer: 192")
+    res_d = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path / "ws_d", use_bwrap=False), client=mc_dis).run(
+        "Find the number of spanning trees."
+    )
+    assert len(mc_dis.chat_payloads) == 3
+    assert mc_dis.decide_calls == 2  # 1 route+difficulty + 1 tournament
+    assert extract_comparable_answer("", res_d.final_answer) == "192"
+    traj_d = json.loads(res_d.trajectory_path.read_text(encoding="utf-8"))
+    assert traj_d["deep_meta"]["resolution"] == "parallel_adjudicated"
+    assert "tournament" in traj_d["deep_meta"]
+
+
+def test_tool_turn1_breaker_nudge_and_missing_solution_verifier(tmp_path: Path) -> None:
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    ws = tmp_path / "ws_tool_nudge"
+    ws.mkdir()
+
+    class MockToolNudgeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.payloads: list[dict[str, Any]] = []
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                supports_systemone=True,
+                supports_wsp_scale=True,
+                wsp_default_scale=2.5,
+            )
+
+        def systemone_decide(self, state: str, questions: dict[str, dict[str, Any]], **_: Any) -> dict[str, dict[str, Any]]:
+            return {
+                "route": {"type": "choice", "choice": "python_verify", "confidence": 0.95},
+                "tier": {"type": "choice", "choice": "tool", "confidence": 0.99},
+                "difficulty": {"type": "score", "score": 1.8, "confidence": 0.8},
+            }
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            self.calls += 1
+            self.payloads.append(payload)
+            if self.calls == 1:
+                # Turn 1 hits breaker before calling bash -> must nudge instead of killing loop!
+                return ChatTurnResult(
+                    content="",
+                    reasoning_content="Planning algorithm for /workspace/solution.py...",
+                    cot_breaker_reason="max_chars",
+                    prompt_tokens=200,
+                    completion_tokens=1500,
+                )
+            if self.calls == 2:
+                # Model tries to stop without writing solution.py -> verifier must reject!
+                return ChatTurnResult(content="I have designed the algorithm.", prompt_tokens=300, completion_tokens=20)
+            if self.calls == 3:
+                # Model writes /workspace/solution.py via bash.
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "printf 'def solve(): return 42\\n' > /workspace/solution.py"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=350,
+                    completion_tokens=40,
+                )
+            return ChatTurnResult(content="Wrote /workspace/solution.py.", prompt_tokens=400, completion_tokens=15)
+
+        def close(self) -> None:
+            pass
+
+    mc = MockToolNudgeClient()
+    res = FreeAdaptRunner(RunConfig(workspace_dir=ws, harnesses_dir=DEFAULT_HARNESSES_DIR, use_bwrap=True), client=mc).run(
+        "Write `/workspace/solution.py` defining `solve() -> int`."
+    )
+    assert mc.calls == 4
+    assert mc.payloads[1].get("tool_choice") == "required"
+    assert mc.payloads[1].get("enable_thinking") is False
+    assert (ws / "solution.py").is_file()
+    assert res.verifier_repairs == 1
+    assert "nudge_tool" == res.turn_metrics[0].get("breaker_action")
+
+
+def test_executable_ideate_evolution_loop(tmp_path: Path) -> None:
+    from freeadapt.deep import is_executable_invention_task
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    assert is_executable_invention_task("Propose a novel cache eviction algorithm.") is False
+    task_exec = "Design and implement a novel online cache eviction policy in `/workspace/solution.py`."
+    assert is_executable_invention_task(task_exec) is True
+
+    ws = tmp_path / "ws_evolve"
+    ws.mkdir()
+
+    class MockEvolveClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                supports_systemone=True,
+                supports_wsp_scale=True,
+                wsp_default_scale=2.5,
+            )
+
+        def systemone_decide(self, state: str, questions: dict[str, dict[str, Any]], **_: Any) -> dict[str, dict[str, Any]]:
+            return {
+                "route": {"type": "choice", "choice": "ideate_novel", "confidence": 0.96},
+                "tier": {"type": "choice", "choice": "deep", "confidence": 0.95},
+                "difficulty": {"type": "score", "score": 2.0, "confidence": 0.8},
+            }
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            self.calls += 1
+            if self.calls == 1:
+                # Stage 1 writes initial solution.py via bash.
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "printf 'class CachePolicy:\\n    pass\\n' > /workspace/solution.py"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=200,
+                    completion_tokens=40,
+                )
+            if self.calls == 2:
+                return ChatTurnResult(content="Stage 1: SLRU beat LRU by +6pp.", prompt_tokens=250, completion_tokens=30)
+            if self.calls == 3:
+                # Stage 2 refines solution.py via bash.
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc2",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "printf 'class CachePolicy:\\n    def access(self, k): return False\\n' > /workspace/solution.py"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=300,
+                    completion_tokens=45,
+                )
+            return ChatTurnResult(content="Stage 2 verified final policy.", prompt_tokens=320, completion_tokens=25)
+
+        def close(self) -> None:
+            pass
+
+    mc = MockEvolveClient()
+    res = FreeAdaptRunner(RunConfig(workspace_dir=ws, harnesses_dir=DEFAULT_HARNESSES_DIR, use_bwrap=True), client=mc).run(task_exec)
+    assert res.overlay_name == "ideate_novel"
+    assert res.compute_tier == "deep"
+    assert (ws / "solution.py").is_file()
+    assert "def access" in (ws / "solution.py").read_text(encoding="utf-8")
+    traj = json.loads(res.trajectory_path.read_text(encoding="utf-8"))
+    assert traj["deep_meta"]["mode"] == "executable_evolution"
+    assert traj["deep_meta"]["stages"] == 2
+    assert traj["deep_meta"]["files_ok"] is True
+    assert traj["deep_meta"]["repaired"] is False
+
+    # Also verify Stage 3 catches broken Stage 2 import and rolls back to Stage 1 when repair fails.
+    ws_rb = tmp_path / "ws_evolve_rb"
+    ws_rb.mkdir()
+
+    class MockRollbackClient(MockEvolveClient):
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            self.calls += 1
+            if self.calls == 1:
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "printf 'OK = 1\\n' > /workspace/solution.py"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                )
+            if self.calls == 2:
+                return ChatTurnResult(content="Stage 1 ok.", prompt_tokens=120, completion_tokens=15)
+            if self.calls == 3:
+                # Stage 2 introduces a NameError on import!
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc2",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "printf 'X = undefined_var\\n' > /workspace/solution.py"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=150,
+                    completion_tokens=20,
+                )
+            return ChatTurnResult(content="Done.", prompt_tokens=160, completion_tokens=10)
+
+    res_rb = FreeAdaptRunner(
+        RunConfig(workspace_dir=ws_rb, harnesses_dir=DEFAULT_HARNESSES_DIR, use_bwrap=True),
+        client=MockRollbackClient(),
+    ).run(task_exec)
+    traj_rb = json.loads(res_rb.trajectory_path.read_text(encoding="utf-8"))
+    assert traj_rb["deep_meta"]["repaired"] is True
+    assert traj_rb["deep_meta"]["rolled_back"] is True
+    assert (ws_rb / "solution.py").read_text(encoding="utf-8").strip() == "OK = 1"
