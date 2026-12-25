@@ -537,7 +537,7 @@ class FreeAdaptRunner:
                     and tool_choice_override != "none"
                     and total_tool_calls == 0
                     and tool_nudges < 2
-                    and (compute_tier == "tool" or overlay.name in ("python_verify", "csv_audit", "general_reason"))
+                    and (compute_tier == "tool" or overlay.name in ("python_verify", "csv_audit", "general_reason", "ideate_novel"))
                     and not stop_tag.startswith("answer_converged(")
                 )
                 if can_nudge_tool:

@@ -1,2 +1,3 @@
 - Math/compute: never calculate by hand; run one `python3 -c` call immediately and reply with the final value only.
-- Workspace Python edits: run `head -n 200 /workspace/*.py` first, then patch and run `quick_check.sh`, then reply in 1-2 sentences.
+- Existing workspace edits: run `head -n 200 /workspace/*.py` first, then patch and run `quick_check.sh`, then reply in 1-2 sentences.
+- New file tasks (empty `/workspace`): write the file AND run brute-force + edge-case + large-N timing tests in ONE `bash` call, then stop immediately once all checks pass.

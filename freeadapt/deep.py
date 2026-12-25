@@ -797,6 +797,235 @@ def run_science_dual_path(
     )
 
 
+_EXEC_INVENTION_FILE_RE = re.compile(
+    r"(?:write|create|implement|save)[^\n`]{0,80}`?/workspace/([A-Za-z0-9_./-]+\.py)`?",
+    re.IGNORECASE,
+)
+
+
+def is_executable_invention_task(task: str) -> bool:
+    """Detect novel policy/algorithm invention tasks targeting an executable Python file."""
+    return bool(_EXEC_INVENTION_FILE_RE.search(task))
+
+
+def _required_workspace_py_files(task: str) -> list[str]:
+    return sorted(set(_EXEC_INVENTION_FILE_RE.findall(task)))
+
+
+def _check_required_py_files(workspace_dir: Path, req_files: list[str], *, sim_script: Path | None = None) -> tuple[bool, str]:
+    if not req_files:
+        return True, "ok"
+    missing = [rel for rel in req_files if not (workspace_dir / rel).is_file()]
+    if missing:
+        return False, f"missing: {', '.join(missing)}"
+    for rel in req_files:
+        p = workspace_dir / rel
+        try:
+            compile(p.read_text(encoding="utf-8"), str(p), "exec")
+        except SyntaxError as exc:
+            return False, f"syntax_error({rel}): {exc}"
+    return True, "ok"
+
+
+def _verify_py_files_runtime(
+    runner: FreeAdaptRunner,
+    overlay: Overlay,
+    session_dir: Path,
+    req_files: list[str],
+    *,
+    sim_script: Path | None = None,
+) -> tuple[bool, str]:
+    """Compile + import-check required files (and run sim_bench.py if present) inside sandbox."""
+    ok, msg = _check_required_py_files(runner.config.workspace_dir, req_files)
+    if not ok or not req_files:
+        return ok, msg
+    from freeadapt.sandbox import BwrapBashSandbox
+
+    sb = BwrapBashSandbox(
+        runner.config.workspace_dir,
+        session_dir,
+        overlay_bin_dir=overlay.bin_dir,
+        allow_network=runner.config.allow_network,
+        default_timeout_s=20,
+        use_bwrap=runner.config.use_bwrap,
+    )
+    mod_name = Path(req_files[0]).stem
+    ws_dir = "/workspace" if runner.config.use_bwrap else str(runner.config.workspace_dir)
+    cmd = f'python3 -c "import sys; sys.path.insert(0, {ws_dir!r}); import {mod_name}"'
+    if sim_script is not None and sim_script.is_file():
+        sim_target = session_dir / "sim_bench.py"
+        if sim_target.resolve() != sim_script.resolve():
+            shutil.copy2(sim_script, sim_target)
+        sim_cmd_path = "/freehand/sim_bench.py" if runner.config.use_bwrap else str(sim_target)
+        cmd = f"{cmd} && python3 {sim_cmd_path}"
+    res = sb.run_bash(cmd, timeout_s=20, turn=0)
+    if res.exit_code != 0 or res.timed_out:
+        err_tail = (res.stderr or res.stdout or f"exit={res.exit_code}").strip().splitlines()
+        detail = err_tail[-1][:200] if err_tail else f"exit={res.exit_code}"
+        return False, f"runtime_error: {detail}"
+    return True, "ok"
+
+
+def run_executable_evolution(
+    runner: FreeAdaptRunner,
+    task: str,
+    overlay: Overlay,
+    route_reason: str,
+    caps: EngineCapabilities,
+    session_dir: Path,
+) -> RunResult:
+    """Executable Generate-Simulate-Mutate loop inside bwrap for novel algorithm/policy invention.
+
+    Stage 1: Build toy benchmark in /freehand/sim_bench.py + test baselines vs 2-3 orthogonal candidates + write winner.
+    Stage 2: Adversarial mutation & multi-regime hardening against edge cases, shifts, and strict budgets.
+    Stage 3: Deterministic file & syntax guard (1 repair turn only if required file is missing or broken).
+    """
+    t0 = time.perf_counter()
+    sub_results: list[tuple[str, RunResult]] = []
+    req_files = _required_workspace_py_files(task)
+    target_hint = f"`/workspace/{req_files[0]}`" if req_files else "`/workspace/solution.py`"
+
+    # Stage 1: Generate baselines + 2-3 structurally distinct candidates + toy simulator + write initial winner.
+    s1_prompt = (
+        f"{task}\n\n"
+        "[Stage 1: Generate & Simulate — concise thinking (<=500 tok), act via bash immediately]\n"
+        "1. Write ONE self-contained simulator `/freehand/sim_bench.py` modeling the hard regimes described above "
+        "(plus standard baselines and any strict budget/capacity/anti-cheat invariants).\n"
+        "2. Implement and benchmark 2-3 structurally distinct novel candidate mechanisms (invert baseline assumptions "
+        "or import cross-domain mechanisms) in `/freehand/sim_bench.py` and print a compact numeric leaderboard.\n"
+        f"3. Immediately write the best-scoring candidate into {target_hint} and verify it imports cleanly and passes basic invariants.\n"
+        "Finish Stage 1 with a brief 4-line summary of baseline scores, candidate scores, and the winning mechanism."
+    )
+    s1_res = runner._run_single_loop(
+        s1_prompt,
+        overlay=overlay,
+        route_reason=f"{route_reason}|evolve_s1_sim",
+        compute_tier="deep",
+        caps=caps,
+        session_dir=session_dir / "stage1_sim",
+        max_turns_override=3,
+        temperature_override=0.6,
+        max_reasoning_chars_override=5_500,
+        max_tokens_override=3584 if caps.kind == "ignis" else None,
+    )
+    sub_results.append(("stage1_sim", s1_res))
+
+    # Copy Stage 1 simulator into Stage 2 /freehand/ so Stage 2 mutates directly instead of rewriting from scratch.
+    s1_sim_file = session_dir / "stage1_sim" / "sim_bench.py"
+    s2_dir = session_dir / "stage2_mutate"
+    s2_dir.mkdir(parents=True, exist_ok=True)
+    has_s1_sim = False
+    if s1_sim_file.is_file():
+        shutil.copy2(s1_sim_file, s2_dir / "sim_bench.py")
+        has_s1_sim = True
+
+    # Snapshot Stage 1 required files as a monotonic rollback anchor if Stage 2 introduces a runtime regression.
+    s1_backup: dict[str, str] = {}
+    for rel in req_files:
+        fp = runner.config.workspace_dir / rel
+        if fp.is_file():
+            s1_backup[rel] = fp.read_text(encoding="utf-8", errors="ignore")
+
+    # Read current candidate file snippet if created so Stage 2 sees exact code + Stage 1 metrics.
+    cur_code_preview = s1_backup.get(req_files[0], "")[:3000] if req_files else ""
+
+    # Stage 2: Adversarial Stress-Test & Targeted Mutation across harder/varied hidden regimes.
+    sim_hint = (
+        "Stage 1's simulator is already copied at `/freehand/sim_bench.py` — extend and run it directly via `bash`.\n"
+        if has_s1_sim
+        else ""
+    )
+    s2_prompt = (
+        f"{task}\n\n"
+        f"--- Stage 1 Simulation Summary ---\n{s1_res.final_answer[:1800]}\n\n"
+        + (f"--- Current {target_hint} ---\n```python\n{cur_code_preview}\n```\n\n" if cur_code_preview else "")
+        + "[Stage 2: Adversarial Mutation & Hardening — concise thinking (<=500 tok)]\n"
+        + sim_hint
+        + "1. Stress-test the current policy in `bash` against ADVERSARIAL hidden variations: different random seeds, "
+        "stronger regime shifts/scans/rotations/bursts, higher seasonal amplitude vs noise, tighter capacity/budget bounds, and cold-start invariants.\n"
+        "2. Check BOTH precision and recall / worst-case margin: diagnose any failure mode (e.g. false positives on smooth waves, "
+        "scan eviction of protected hot keys, premature local-minima trapping) and mutate the mechanism across 1-2 quick test cycles "
+        "until it beats ALL baselines by a wide margin across every stress regime.\n"
+        f"3. Write the final verified, clean, fast implementation to {target_hint} and confirm via `bash` that it passes every invariant and beats every baseline.\n"
+        "Reply concisely with the final mechanism and verified benchmark margins."
+    )
+    s2_res = runner._run_single_loop(
+        s2_prompt,
+        overlay=overlay,
+        route_reason=f"{route_reason}|evolve_s2_mutate",
+        compute_tier="deep",
+        caps=caps,
+        session_dir=s2_dir,
+        max_turns_override=4,
+        temperature_override=0.45,
+        max_reasoning_chars_override=5_500,
+        max_tokens_override=4096 if caps.kind == "ignis" else None,
+    )
+    sub_results.append(("stage2_mutate", s2_res))
+    final_res = s2_res
+
+    # Stage 3: Deterministic runtime guard (compile + import + sim_bench smoke check) with Stage 1 rollback.
+    active_sim = (s2_dir / "sim_bench.py") if (s2_dir / "sim_bench.py").is_file() else (s1_sim_file if s1_sim_file.is_file() else None)
+    ok_files, file_status = _verify_py_files_runtime(
+        runner, overlay, session_dir, req_files, sim_script=active_sim
+    )
+    repaired = False
+    rolled_back = False
+    if not ok_files:
+        repaired = True
+        repair_prompt = (
+            f"{task}\n\n"
+            f"[Stage 3: Required File & Runtime Repair] Verification failed: {file_status}.\n"
+            f"Stage 1 notes:\n{s1_res.final_answer[:900]}\n"
+            f"Stage 2 notes:\n{s2_res.final_answer[:900]}\n\n"
+            f"Immediately call `bash` to fix {target_hint}, run `python3 -m py_compile` and verify it runs without runtime errors."
+        )
+        s3_res = runner._run_single_loop(
+            repair_prompt,
+            overlay=overlay,
+            route_reason=f"{route_reason}|evolve_s3_repair",
+            compute_tier="deep",
+            caps=caps,
+            session_dir=session_dir / "stage3_repair",
+            max_turns_override=2,
+            temperature_override=0.25,
+            max_reasoning_chars_override=3_500,
+            max_tokens_override=3072 if caps.kind == "ignis" else None,
+        )
+        sub_results.append(("stage3_repair", s3_res))
+        final_res = s3_res
+        ok_files, file_status = _verify_py_files_runtime(
+            runner, overlay, session_dir, req_files, sim_script=active_sim
+        )
+        if not ok_files and s1_backup:
+            for rel, content in s1_backup.items():
+                (runner.config.workspace_dir / rel).write_text(content, encoding="utf-8")
+            ok_rb, rb_status = _verify_py_files_runtime(runner, overlay, session_dir, req_files, sim_script=None)
+            if ok_rb:
+                rolled_back = True
+                ok_files = True
+                file_status = f"rolled_back_to_stage1({file_status})"
+
+    return _aggregate_results(
+        final_answer=final_res.final_answer,
+        overlay=overlay,
+        route_reason=route_reason,
+        compute_tier="deep",
+        caps=caps,
+        session_dir=session_dir,
+        sub_results=sub_results,
+        deep_meta={
+            "mode": "executable_evolution",
+            "stages": len(sub_results),
+            "repaired": repaired,
+            "rolled_back": rolled_back,
+            "file_check": file_status,
+            "files_ok": ok_files,
+        },
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
 def run_ideate_bisociation(
     runner: FreeAdaptRunner,
     task: str,
@@ -805,7 +1034,9 @@ def run_ideate_bisociation(
     caps: EngineCapabilities,
     session_dir: Path,
 ) -> RunResult:
-    """3-step Evolutionary Bisociation loop: baselines+assumptions -> orthogonal inversion -> crossover."""
+    """Evolutionary ideation: executable Generate-Simulate-Mutate for code tasks, 3-step Bisociation for text."""
+    if is_executable_invention_task(task):
+        return run_executable_evolution(runner, task, overlay, route_reason, caps, session_dir)
     t0 = time.perf_counter()
     sub_results: list[tuple[str, RunResult]] = []
 

@@ -1,15 +1,20 @@
 {
   "name": "ideate_novel",
-  "description": "Open-ended research ideation, brainstorming novel algorithms, architectures, hypotheses, or creative design tradeoffs where originality and escaping conventional solutions matter. Do NOT choose for bugfixes, factual QA, MCQ exams, CSV audits, or strict format constraints.",
+  "description": "Open-ended research ideation, brainstorming, or inventing/optimizing a novel algorithm, heuristic, policy, scheduler, optimizer, or anomaly detector to outperform standard baselines (including writing and simulating a Python policy in /workspace/solution.py). Do NOT choose for exact-spec bugfixes, standard textbook data-structure/algorithm implementations (e.g. Dijkstra, KMP, 2-SAT, Fenwick, bitmask DP), MCQ exams, CSV audits, or strict text format constraints.",
   "keywords": [
     "novel idea",
+    "novel online",
     "brainstorm",
     "propose novel",
     "invent",
     "creative design",
     "new algorithm",
+    "outperform",
+    "beat both",
+    "beating both",
     "research ideas",
     "unconventional",
-    "beyond standard"
+    "beyond standard",
+    "simulate and tune"
   ]
 }
