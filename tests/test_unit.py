@@ -759,3 +759,245 @@ def test_constraint_verify_overlay_routing_and_verifier() -> None:
     assert mod.verify_response(json_task, '{"items": [], "checksum": 0}') == []
     assert mod.verify_response(json_task, '{"items": []}') != []
     assert mod.verify_response(json_task, "not json") != []
+
+
+def test_cot_circuit_breaker_modes_and_no_false_positive() -> None:
+    from freeadapt.engine import CoTBreakerConfig, CoTCircuitBreaker
+
+    # 1. Productive diverse math/physics reasoning must NOT trip breaker.
+    b_ok = CoTCircuitBreaker(CoTBreakerConfig(max_reasoning_chars=12_000))
+    topics = [
+        "Apply conservation of angular momentum to the two-body scattering cross section in the center-of-mass frame.",
+        "Evaluate the contour integral by closing in the upper half-plane where the simple pole lies at z = i*kappa.",
+        "In nucleophilic acyl substitution, the tetrahedral intermediate collapses by expelling the weakest base.",
+        "Check dimensional consistency: Planck constant times frequency yields joules, matching the potential barrier.",
+        "For the spin-orbit coupling perturbation, expand L dot S using (J^2 - L^2 - S^2)/2 across degenerate multiplets.",
+        "Under adiabatic compression of an ideal diatomic gas, T*V^(gamma-1) stays invariant with gamma = 7/5.",
+        "In eukaryotic mRNA splicing, the 2'-OH of the branch-point adenosine attacks the 5' splice site phosphodiester bond.",
+        "Verify the limiting case as mass M approaches infinity: the reduced mass mu converges smoothly to m.",
+    ]
+    diverse = "\n".join(
+        f"Note {i} (val={i*i + 3*i + 7}, k={i/10:.1f}): {topics[i % len(topics)]} Delta={i*17 % 97}."
+        for i in range(40)
+    )
+    assert len(diverse) > 4500
+    for i in range(0, len(diverse), 120):
+        assert b_ok.feed(diverse[i : i + 120]) is None
+
+    # 2. Compression collapse / exact phrase repetition trips breaker quickly.
+    b_rep = CoTCircuitBreaker(CoTBreakerConfig(max_reasoning_chars=12_000))
+    loop_txt = "Let us recheck the integral over x from 0 to infinity carefully. " * 60
+    reason = None
+    for i in range(0, len(loop_txt), 100):
+        reason = b_rep.feed(loop_txt[i : i + 100])
+        if reason:
+            break
+    assert reason is not None and reason.startswith("repetition_")
+
+    # 3. Circular hesitation spiral trips hesitation_spiral only when novelty collapses.
+    b_hes = CoTCircuitBreaker(CoTBreakerConfig(max_reasoning_chars=12_000, zlib_ratio_threshold=0.05))
+    prefix = " ".join(f"term{i}_val{i*7}" for i in range(260)) + "\n"
+    spiral = (
+        "Wait, maybe option A is better. Actually, hold on, let me recheck option B. "
+        "Wait, actually option A could be wrong, let me double-check option B. "
+        "Hmm, on second thought wait, let me reconsider option A vs option B. "
+    ) * 10
+    full = prefix + spiral
+    reason_hes = None
+    for i in range(0, len(full), 150):
+        reason_hes = b_hes.feed(full[i : i + 150])
+        if reason_hes:
+            break
+    assert reason_hes is not None and ("hesitation_spiral" in reason_hes or "repetition_" in reason_hes)
+
+    # 3b. High-novelty reasoning with frequent "Wait"/"Actually" transitions must NOT trip.
+    b_prod = CoTCircuitBreaker(CoTBreakerConfig(max_reasoning_chars=12_000))
+    prod_wait = " ".join(
+        f"Wait actually check_step_{i} alpha_{i*3} beta_{i*5} gamma_{i*7} delta_{i*11} epsilon_{i*13}."
+        for i in range(60)
+    )
+    for i in range(0, len(prod_wait), 150):
+        assert b_prod.feed(prod_wait[i : i + 150]) is None
+
+    # 4. Answer-convergence saturation trips when same option concluded twice + new doubt pivot.
+    b_conv = CoTCircuitBreaker(
+        CoTBreakerConfig(
+            max_reasoning_chars=12_000,
+            answer_converge_min_chars=1000,
+            min_check_chars=500,
+            check_interval_chars=128,
+        )
+    )
+    pad = " ".join(f"unique_token_{i}_{i*13}" for i in range(180))
+    conv_txt = (
+        pad
+        + " Therefore the correct option is B. Checking units gives unique_check_991. "
+        + "Hence the answer is B. Wait, let me double-check if C could work even though all limiting cases match."
+        + " Let me reconsider every single term from scratch again just in case."
+    )
+    reason_conv = None
+    for i in range(0, len(conv_txt), 200):
+        reason_conv = b_conv.feed(conv_txt[i : i + 200])
+        if reason_conv:
+            break
+    assert reason_conv == "answer_converged(B)"
+
+    # 5. Hard max_chars ceiling.
+    b_cap = CoTCircuitBreaker(CoTBreakerConfig(max_reasoning_chars=500))
+    assert b_cap.feed("a" * 600) == "max_chars"
+
+
+def test_2d_router_direct_safety_and_deep_overlays() -> None:
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    class FakeSystemOneClient:
+        def __init__(self, answers: dict[str, tuple[str | None, float, str]]) -> None:
+            self.answers = answers
+            self.calls = 0
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                supports_systemone=True,
+            )
+
+        def systemone_multi_choice(
+            self, state: str, questions: dict[str, tuple[str, dict[str, str]]], **_: Any
+        ) -> dict[str, tuple[str | None, float, str]]:
+            self.calls += 1
+            return {k: self.answers[k] for k in questions}
+
+    router = IngressRouter(DEFAULT_HARNESSES_DIR)
+
+    # Trivial lookup with high confidence -> single batched call, direct tier allowed.
+    c1 = FakeSystemOneClient({"route": ("open", 0.91, "ok"), "tier": ("direct", 0.98, "ok")})
+    ov, tier, _ = router.route_2d("What HTTP status code means Too Many Requests?", c1)  # type: ignore[arg-type]
+    assert c1.calls == 1
+    assert ov.name == "open" and tier == "direct"
+
+    # Safety guard: MCQ prompt MUST NOT downgrade to direct even if tier says direct.
+    mcq = "Pick one:\nA) 1\nB) 2\nC) 3\nD) 4"
+    c2 = FakeSystemOneClient({"route": ("open", 0.90, "ok"), "tier": ("direct", 0.99, "ok")})
+    ov2, tier2, _ = router.route_2d(mcq, c2)  # type: ignore[arg-type]
+    assert ov2.name == "open" and tier2 == "deep"
+
+    # Safety guard: workspace path blocks direct tier.
+    c3 = FakeSystemOneClient({"route": ("open", 0.90, "ok"), "tier": ("direct", 0.99, "ok")})
+    ov3, tier3, _ = router.route_2d("Inspect /workspace/app.py for bugs.", c3)  # type: ignore[arg-type]
+    assert tier3 == "tool"
+
+    # science_verify and ideate_novel overlays always force deep tier.
+    for ov_name in ("science_verify", "ideate_novel"):
+        c4 = FakeSystemOneClient({"route": (ov_name, 0.95, "ok"), "tier": ("tool", 0.80, "ok")})
+        ov4, tier4, _ = router.route_2d("Hard problem", c4)  # type: ignore[arg-type]
+        assert ov4.name == ov_name and tier4 == "deep"
+
+
+def test_runner_direct_breaker_science_dual_path_and_ideate(tmp_path: Path) -> None:
+    from freeadapt.deep import extract_mcq_choice, should_escalate_to_path2
+
+    assert extract_mcq_choice("Reasoning...\nAnswer: C") == "C"
+    assert extract_mcq_choice(r"Final \boxed{B}") == "B"
+
+    mcq_task = (
+        "Compute the ground-state energy.\n\n"
+        "A) 1 eV\nB) 2 eV\nC) 3 eV\nD) 4 eV"
+    )
+    esc_ok, _ = should_escalate_to_path2(mcq_task, "Answer: B", "Short clean derivation.", None)
+    assert esc_ok is False
+    esc_conv, _ = should_escalate_to_path2(mcq_task, "Answer: B", "Long converged derivation.", "answer_converged(B)")
+    assert esc_conv is False
+    esc_brk, _ = should_escalate_to_path2(mcq_task, "Answer: B", "Long spiral...", "hesitation_spiral(pivots=6)")
+    assert esc_brk is True
+
+    class MockDeepClient:
+        def __init__(self, responses: list[ChatTurnResult], route_ans: tuple[str, str]) -> None:
+            self.responses = list(responses)
+            self.route_ans = route_ans
+            self.payloads: list[dict[str, Any]] = []
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                max_ctx=262_144,
+                decode_lanes=2,
+                supports_systemone=True,
+            )
+
+        def systemone_multi_choice(
+            self, state: str, questions: dict[str, tuple[str, dict[str, str]]], **_: Any
+        ) -> dict[str, tuple[str | None, float, str]]:
+            ov_name, tier_name = self.route_ans
+            return {
+                k: ((ov_name, 0.96, "ok") if k == "route" else (tier_name, 0.96, "ok"))
+                for k in questions
+            }
+
+        def stream_chat(self, payload: dict[str, Any], **kwargs: Any) -> ChatTurnResult:
+            self.payloads.append(payload)
+            return self.responses.pop(0)
+
+        def close(self) -> None:
+            pass
+
+    # 1. Direct fast path disables thinking and takes 1 call.
+    mc_direct = MockDeepClient(
+        [ChatTurnResult(content="429", prompt_tokens=30, completion_tokens=2)],
+        ("open", "direct"),
+    )
+    res_d = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path, use_bwrap=False), client=mc_direct).run(
+        "What HTTP status code means Too Many Requests?"
+    )
+    assert res_d.compute_tier == "direct"
+    assert res_d.final_answer == "429"
+    assert mc_direct.payloads[0].get("enable_thinking") is False
+
+    # 2. Science dual-path: Path 1 trips breaker -> synth -> Path 2 disagrees -> Adjudicate picks C.
+    mc_sci = MockDeepClient(
+        [
+            # Path 1 trips breaker before answer
+            ChatTurnResult(
+                content="",
+                reasoning_content="Wait... checking A vs C...",
+                cot_breaker_reason="hesitation_spiral(pivots=6,nov=0.35)",
+                prompt_tokens=200,
+                completion_tokens=400,
+            ),
+            # Path 1 breaker synthesis (enable_thinking=False)
+            ChatTurnResult(content="Answer: A", prompt_tokens=260, completion_tokens=6),
+            # Path 2 orthogonal challenger picks C
+            ChatTurnResult(content="Answer: C", reasoning_content="Invariant check gives C.", prompt_tokens=220, completion_tokens=90),
+            # Adjudicator resolves A vs C -> C
+            ChatTurnResult(content="Answer: C", reasoning_content="Path 1 dropped factor of 2; C holds.", prompt_tokens=380, completion_tokens=70),
+        ],
+        ("science_verify", "deep"),
+    )
+    res_s = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path, use_bwrap=False), client=mc_sci).run(mcq_task)
+    assert res_s.overlay_name == "science_verify"
+    assert res_s.compute_tier == "deep"
+    assert extract_mcq_choice(res_s.final_answer) == "C"
+    assert len(mc_sci.payloads) == 4
+    assert mc_sci.payloads[1].get("enable_thinking") is False
+    traj_s = json.loads(res_s.trajectory_path.read_text(encoding="utf-8"))
+    assert traj_s["deep_meta"]["resolution"] == "adjudicated"
+
+    # 3. Ideate bisociation runs 3 branches (baseline -> diverge -> synthesize).
+    mc_id = MockDeepClient(
+        [
+            ChatTurnResult(content="Baselines + 3 hidden assumptions.", prompt_tokens=150, completion_tokens=80),
+            ChatTurnResult(content="3 inverted novel mechanisms.", prompt_tokens=200, completion_tokens=120),
+            ChatTurnResult(content="Final ranked novel proposal.", prompt_tokens=300, completion_tokens=150),
+        ],
+        ("ideate_novel", "deep"),
+    )
+    res_i = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path, use_bwrap=False), client=mc_id).run(
+        "Propose a novel cache eviction algorithm."
+    )
+    assert res_i.overlay_name == "ideate_novel"
+    assert res_i.final_answer == "Final ranked novel proposal."
+    assert len(mc_id.payloads) == 3
+    assert mc_id.payloads[1].get("temperature") == 0.95

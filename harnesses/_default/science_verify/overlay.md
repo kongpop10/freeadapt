@@ -1,0 +1,4 @@
+- Quantitative checks: for any algebra, units, stoichiometry, eigenvalues, integrals, or numerical comparison, run one `python3 -c` call (sympy, numpy, scipy, mpmath available) instead of mental arithmetic.
+- Conceptual & MCQ discipline: test options by elimination using physical/mathematical invariants (units, limiting cases, symmetry, conservation laws, parity) before committing.
+- Keep `<think>` telegraphic and forward-moving: state key equation/invariant, eliminate wrong choices, commit decisively without circular re-checking.
+- Follow the user's exact answer format (e.g., `Answer: X`).
