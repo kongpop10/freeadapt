@@ -1573,3 +1573,187 @@ def test_wsp_adapter_multislot_discovery_and_routing(tmp_path: Path) -> None:
     assert r_zero._resolve_wsp("deep", caps_multi) == (0.0, None)
     assert r_zero._resolve_wsp("tool", caps_multi) == (0.0, None)
     assert r_zero._resolve_wsp("deep", caps_promoted) == (0.0, None)
+
+
+def test_g5_artifact_nudge_stage3_fallback_and_g3_short_mcq_noul_audit(tmp_path: Path) -> None:
+    from freeadapt.deep import extract_mcq_choice
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+
+    # 1. Artifact-aware nudge_tool fires even after total_tool_calls > 0 if /workspace/solution.py is missing.
+    ws_nudge = tmp_path / "ws_post_tool_nudge"
+    ws_nudge.mkdir()
+
+    class MockPostToolNudgeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.payloads: list[dict[str, Any]] = []
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                supports_systemone=True,
+                supports_wsp_scale=True,
+                wsp_default_scale=2.0,
+            )
+
+        def systemone_decide(self, state: str, questions: dict[str, dict[str, Any]], **_: Any) -> dict[str, dict[str, Any]]:
+            return {
+                "route": {"type": "choice", "choice": "python_verify", "confidence": 0.95},
+                "tier": {"type": "choice", "choice": "tool", "confidence": 0.99},
+                "difficulty": {"type": "score", "score": 1.6, "confidence": 0.8},
+            }
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            self.calls += 1
+            self.payloads.append(payload)
+            if self.calls == 1:
+                # Turn 1 runs a scratch bash command (total_tool_calls becomes 1), does NOT write solution.py yet.
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": json.dumps({"command": "echo bench_ok"})},
+                        }
+                    ],
+                    prompt_tokens=150,
+                    completion_tokens=30,
+                )
+            if self.calls == 2:
+                # Turn 2 hits CoT breaker while trying to write solution.py -> must nudge with tool_choice=required!
+                return ChatTurnResult(
+                    content="",
+                    reasoning_content="Designing final /workspace/solution.py...",
+                    cot_breaker_reason="max_chars",
+                    prompt_tokens=220,
+                    completion_tokens=1200,
+                )
+            if self.calls == 3:
+                return ChatTurnResult(
+                    tool_calls=[
+                        {
+                            "id": "tc2",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "printf 'def solve(): return 7\\n' > /workspace/solution.py"}),
+                            },
+                        }
+                    ],
+                    prompt_tokens=300,
+                    completion_tokens=40,
+                )
+            return ChatTurnResult(content="Wrote /workspace/solution.py.", prompt_tokens=340, completion_tokens=15)
+
+        def close(self) -> None:
+            pass
+
+    mc_n = MockPostToolNudgeClient()
+    res_n = FreeAdaptRunner(RunConfig(workspace_dir=ws_nudge, harnesses_dir=DEFAULT_HARNESSES_DIR, use_bwrap=True), client=mc_n).run(
+        "Implement `solve()` in `/workspace/solution.py`."
+    )
+    assert mc_n.calls == 4
+    assert res_n.turn_metrics[1].get("breaker_action") == "nudge_tool"
+    assert mc_n.payloads[2].get("tool_choice") == "required"
+    assert mc_n.payloads[2].get("enable_thinking") is False
+    assert (ws_nudge / "solution.py").is_file()
+
+    # 2. G5 Stage 3 uses force_tool_turn1 (tool_choice=required, enable_thinking=False) and recovers code block if still missing.
+    ws_fb = tmp_path / "ws_stage3_fb"
+    ws_fb.mkdir()
+
+    class MockStage3FallbackClient:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, Any]] = []
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                supports_systemone=True,
+                supports_wsp_scale=True,
+                wsp_default_scale=2.0,
+            )
+
+        def systemone_decide(self, state: str, questions: dict[str, dict[str, Any]], **_: Any) -> dict[str, dict[str, Any]]:
+            return {
+                "route": {"type": "choice", "choice": "ideate_novel", "confidence": 0.97},
+                "tier": {"type": "choice", "choice": "deep", "confidence": 0.99},
+                "difficulty": {"type": "score", "score": 1.9, "confidence": 0.8},
+            }
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            self.payloads.append(payload)
+            return ChatTurnResult(
+                content="```python\ndef detect_anomalies(series):\n    return []\n```",
+                prompt_tokens=150,
+                completion_tokens=40,
+            )
+
+        def close(self) -> None:
+            pass
+
+    mc_fb = MockStage3FallbackClient()
+    res_fb = FreeAdaptRunner(
+        RunConfig(workspace_dir=ws_fb, harnesses_dir=DEFAULT_HARNESSES_DIR, use_bwrap=True, max_verifier_repairs=0),
+        client=mc_fb,
+    ).run("Design and implement a detector in `/workspace/solution.py`: `detect_anomalies(series)`.")
+    assert (ws_fb / "solution.py").is_file()
+    assert "def detect_anomalies" in (ws_fb / "solution.py").read_text(encoding="utf-8")
+    traj_fb = json.loads(res_fb.trajectory_path.read_text(encoding="utf-8"))
+    assert traj_fb["deep_meta"]["file_check"] == "recovered_from_code_block"
+    # Stage 3 Turn 1 must have forced tool_choice="required" + enable_thinking=False.
+    assert any(p.get("tool_choice") == "required" and p.get("enable_thinking") is False for p in mc_fb.payloads)
+
+    # 3. G3 short zero-tool MCQ (<1200 tokens) still runs 0-decode decide_noul and triggers contrastive qualifier audit.
+    mcq_qual = (
+        "Which issues are the most common sources of difficult-to-spot erroneous results?\n"
+        "A) 2 and 3\nB) 3 and 4\nC) All\nD) 2, 3 and 4"
+    )
+
+    class MockShortMcqNoulClient:
+        def __init__(self) -> None:
+            self.noul_calls = 0
+            self.payloads: list[dict[str, Any]] = []
+
+        def discover(self) -> EngineCapabilities:
+            return EngineCapabilities(
+                kind="ignis",
+                base_url="http://127.0.0.1:8080",
+                model_id="daisyrose-heretic-v2-27b-ignis-16g",
+                supports_systemone=True,
+                supports_wsp_scale=True,
+                wsp_default_scale=2.0,
+            )
+
+        def systemone_decide(self, state: str, questions: dict[str, dict[str, Any]], **_: Any) -> dict[str, dict[str, Any]]:
+            return {
+                "route": {"type": "choice", "choice": "science_verify", "confidence": 0.92},
+                "tier": {"type": "choice", "choice": "deep", "confidence": 0.90},
+                "difficulty": {"type": "score", "score": 0.95, "confidence": 0.8},
+            }
+
+        def decide_noul(self, state: str, instructions: str, **_: Any) -> tuple[float, str]:
+            self.noul_calls += 1
+            return 0.42, "ok"
+
+        def stream_chat(self, payload: dict[str, Any], **_: Any) -> ChatTurnResult:
+            self.payloads.append(payload)
+            if len(self.payloads) == 1:
+                return ChatTurnResult(content="Answer: D", reasoning_content="Initial guess D.", prompt_tokens=120, completion_tokens=1350)
+            return ChatTurnResult(content="Qualifier 'difficult-to-spot' excludes loud chr mismatch. Answer: B", prompt_tokens=200, completion_tokens=180)
+
+        def close(self) -> None:
+            pass
+
+    mc_q = MockShortMcqNoulClient()
+    res_q = FreeAdaptRunner(RunConfig(workspace_dir=tmp_path / "ws_q", harnesses_dir=DEFAULT_HARNESSES_DIR, use_bwrap=False), client=mc_q).run(mcq_qual)
+    assert mc_q.noul_calls == 1
+    assert extract_mcq_choice(res_q.final_answer) == "B"
+    assert "[Contrastive Verification Audit]" in mc_q.payloads[1]["messages"][1]["content"]
+    traj_q = json.loads(res_q.trajectory_path.read_text(encoding="utf-8"))
+    assert traj_q["deep_meta"]["escalation_reason"] == "low_noul_confidence(0.42)"
+    assert traj_q["deep_meta"]["audit_choice"] == "B"

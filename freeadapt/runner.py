@@ -366,6 +366,7 @@ class FreeAdaptRunner:
         temperature_override: float | None = None,
         max_reasoning_chars_override: int | None = None,
         tool_choice_override: str | None = None,
+        force_tool_turn1: bool = False,
         max_tokens_override: int | None = None,
         wsp_scale_override: float | None = None,
         extra_user_message: str | None = None,
@@ -440,7 +441,7 @@ class FreeAdaptRunner:
         total_out = 0
         total_tool_calls = 0
         tool_nudges = 0
-        force_tool_next_turn = False
+        force_tool_next_turn = force_tool_turn1
         turn_metrics: list[dict[str, Any]] = []
         reasoning_by_turn: dict[str, str] = {}
         final_answer = ""
@@ -564,10 +565,16 @@ class FreeAdaptRunner:
                 if turn_res.reasoning_content:
                     reasoning_by_turn[str(turn)] = turn_res.reasoning_content
                 tail_note = turn_res.reasoning_content[-2000:].strip()
+                req_py_files = re.findall(
+                    r"(?:write|create|implement|save)[^\n]{0,80}`?/workspace/([A-Za-z0-9_./-]+\.py)`?",
+                    task,
+                    flags=re.IGNORECASE,
+                )
+                missing_req_py = [rel for rel in sorted(set(req_py_files)) if not (eff_workspace / rel).is_file()]
                 can_nudge_tool = (
                     turn < eff_max_turns
                     and tool_choice_override != "none"
-                    and total_tool_calls == 0
+                    and (total_tool_calls == 0 or bool(missing_req_py))
                     and tool_nudges < 2
                     and (compute_tier == "tool" or overlay.name in ("python_verify", "csv_audit", "general_reason", "ideate_novel"))
                     and not stop_tag.startswith("answer_converged(")
@@ -577,8 +584,13 @@ class FreeAdaptRunner:
                     force_tool_next_turn = True
                     tm_entry["breaker_action"] = "nudge_tool"
                     plan_tail = turn_res.reasoning_content[-2500:].strip()
+                    miss_hint = (
+                        f"Missing required file(s): {', '.join('/workspace/' + m for m in missing_req_py)}. "
+                        if missing_req_py
+                        else ""
+                    )
                     nudge_msg = (
-                        f"[harness] Thinking stopped early ({stop_tag}) before any tool call. "
+                        f"[harness] Thinking stopped early ({stop_tag}). {miss_hint}"
                         "Thinking is disabled for this turn and a `bash` call is required: immediately execute a `bash` command "
                         "to write the required file (e.g. `cat <<'EOF' > /workspace/solution.py`) or run your verification script now.\n\n"
                         f"Your design notes:\n{plan_tail}"

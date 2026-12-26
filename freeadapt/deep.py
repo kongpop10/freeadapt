@@ -631,7 +631,10 @@ def run_science_dual_path(
             s1_probe = extract_concise_summary(p1_res.final_answer, p1_reasoning, max_chars=900)
             noul_p, _ = runner.client.decide_noul(
                 state=f"Problem:\n{task[:1200]}\n\nProposed solution (no code executed):\n{s1_probe}",
-                instructions="Is this proposed answer rigorously derived and completely free of algebraic, logical, or edge-case flaws?",
+                instructions=(
+                    "Is this proposed answer rigorously derived and free of algebraic, logical, "
+                    "edge-case, or subtle wording/qualifier errors (e.g., silent vs obvious errors, 'only', 'except', 'most common')?"
+                ),
             )
             if noul_p is not None:
                 deep_meta["p1_noul_confidence"] = round(noul_p, 3)
@@ -640,18 +643,33 @@ def run_science_dual_path(
                     audit_reason = f"low_noul_confidence({noul_p:.2f})"
         if need_audit:
             s1 = extract_concise_summary(p1_res.final_answer, p1_reasoning, max_chars=700)
-            audit_prompt = (
-                f"{task}\n\n"
-                f"[Invariant Verification Audit] Your first pass selected {c1 or 'an option'} without running any "
-                "executable check and hit/neared the thinking cap.\n"
-                f"First-pass summary:\n{s1}\n\n"
-                "Before finalizing, run ONE concise `bash` call with `python3` or `chem_check` "
-                "(rdkit, sympy, numpy, scipy available) to test the top candidate options against an objective invariant: "
-                "mass/charge/proton balance, exact molecular formula & DBE conservation, RDKit CIP (R)/(S) chirality, "
-                "or reaction-graph connectivity. Keep thinking brief (<500 tokens). If the check falsifies "
-                f"{c1 or 'the first choice'}, switch to the verified option; otherwise confirm it. "
-                "End with the exact required format."
-            )
+            if audit_reason.startswith("low_noul_confidence("):
+                audit_prompt = (
+                    f"{task}\n\n"
+                    f"[Contrastive Verification Audit] Your first pass selected {c1 or 'an option'} without running any "
+                    f"tool ({audit_reason}).\n"
+                    f"First-pass summary:\n{s1}\n\n"
+                    "Before finalizing, audit the top-2 plausible choices cleanly (keep thinking brief, <=500 tokens):\n"
+                    "1. If the problem is quantitative, run ONE concise `bash` call (`python3 -c` or `chem_check`) to verify invariants.\n"
+                    "2. If the problem is conceptual/qualitative, re-read every exact qualifier in the question stem "
+                    "(e.g., 'difficult-to-spot' / silent wrong result vs loud crash/empty output, 'most common', 'always', 'except') "
+                    "and test which individual item(s) strictly satisfy vs violate that qualifier.\n"
+                    f"If the audit falsifies {c1 or 'the first choice'}, switch to the verified option; otherwise confirm it. "
+                    "End with the exact required format."
+                )
+            else:
+                audit_prompt = (
+                    f"{task}\n\n"
+                    f"[Invariant Verification Audit] Your first pass selected {c1 or 'an option'} without running any "
+                    "executable check and hit/neared the thinking cap.\n"
+                    f"First-pass summary:\n{s1}\n\n"
+                    "Before finalizing, run ONE concise `bash` call with `python3` or `chem_check` "
+                    "(rdkit, sympy, numpy, scipy available) to test the top candidate options against an objective invariant: "
+                    "mass/charge/proton balance, exact molecular formula & DBE conservation, RDKit CIP (R)/(S) chirality, "
+                    "or reaction-graph connectivity. Keep thinking brief (<500 tokens). If the check falsifies "
+                    f"{c1 or 'the first choice'}, switch to the verified option; otherwise confirm it. "
+                    "End with the exact required format."
+                )
             audit_dir = session_dir / "verify_audit"
             audit_res = runner._run_single_loop(
                 audit_prompt,
@@ -798,7 +816,7 @@ def run_science_dual_path(
 
 
 _EXEC_INVENTION_FILE_RE = re.compile(
-    r"(?:write|create|implement|save)[^\n`]{0,80}`?/workspace/([A-Za-z0-9_./-]+\.py)`?",
+    r"(?:write|create|implement|save)[^\n]{0,80}`?/workspace/([A-Za-z0-9_./-]+\.py)`?",
     re.IGNORECASE,
 )
 
@@ -942,10 +960,10 @@ def run_executable_evolution(
         + "[Stage 2: Adversarial Mutation & Hardening — concise thinking (<=500 tok)]\n"
         + sim_hint
         + "1. Stress-test the current policy in `bash` against ADVERSARIAL hidden variations: different random seeds, "
-        "stronger regime shifts/scans/rotations/bursts, higher seasonal amplitude vs noise, tighter capacity/budget bounds, and cold-start invariants.\n"
+        "stronger regime shifts/scans/rotations/bursts, both positive and negative perturbations, higher seasonal amplitude vs noise, tighter capacity/budget bounds, and cold-start invariants.\n"
         "2. Check BOTH precision and recall / worst-case margin: diagnose any failure mode (e.g. false positives on smooth waves, "
         "scan eviction of protected hot keys, premature local-minima trapping) and mutate the mechanism across 1-2 quick test cycles "
-        "until it beats ALL baselines by a wide margin across every stress regime.\n"
+        "until it beats ALL baselines by a wide margin across every stress regime without regressing Stage 1 scores.\n"
         f"3. Write the final verified, clean, fast implementation to {target_hint} and confirm via `bash` that it passes every invariant and beats every baseline.\n"
         "Reply concisely with the final mechanism and verified benchmark margins."
     )
@@ -964,7 +982,7 @@ def run_executable_evolution(
     sub_results.append(("stage2_mutate", s2_res))
     final_res = s2_res
 
-    # Stage 3: Deterministic runtime guard (compile + import + sim_bench smoke check) with Stage 1 rollback.
+    # Stage 3: Deterministic runtime guard (compile + import + sim_bench smoke check) with forced bash repair & Stage 1 rollback.
     active_sim = (s2_dir / "sim_bench.py") if (s2_dir / "sim_bench.py").is_file() else (s1_sim_file if s1_sim_file.is_file() else None)
     ok_files, file_status = _verify_py_files_runtime(
         runner, overlay, session_dir, req_files, sim_script=active_sim
@@ -978,7 +996,8 @@ def run_executable_evolution(
             f"[Stage 3: Required File & Runtime Repair] Verification failed: {file_status}.\n"
             f"Stage 1 notes:\n{s1_res.final_answer[:900]}\n"
             f"Stage 2 notes:\n{s2_res.final_answer[:900]}\n\n"
-            f"Immediately call `bash` to fix {target_hint}, run `python3 -m py_compile` and verify it runs without runtime errors."
+            f"Thinking is disabled on Turn 1 and `bash` is required: immediately write a clean, working {target_hint} "
+            f"via `cat <<'EOF' > {target_hint}` and run `python3 -m py_compile` to verify zero runtime errors."
         )
         s3_res = runner._run_single_loop(
             repair_prompt,
@@ -990,6 +1009,7 @@ def run_executable_evolution(
             max_turns_override=2,
             temperature_override=0.25,
             max_reasoning_chars_override=3_500,
+            force_tool_turn1=True,
             max_tokens_override=3072 if caps.kind == "ignis" else None,
         )
         sub_results.append(("stage3_repair", s3_res))
@@ -997,6 +1017,25 @@ def run_executable_evolution(
         ok_files, file_status = _verify_py_files_runtime(
             runner, overlay, session_dir, req_files, sim_script=active_sim
         )
+        # Last-resort deterministic fallback: extract valid fenced Python block if file is still missing.
+        if not ok_files and req_files and not (runner.config.workspace_dir / req_files[0]).is_file():
+            for cand_txt in (s3_res.final_answer, s2_res.final_answer, s1_res.final_answer):
+                blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", cand_txt or "", flags=re.S | re.I)
+                if not blocks:
+                    continue
+                code_cand = max(blocks, key=len).strip() + "\n"
+                if "def " not in code_cand and "class " not in code_cand:
+                    continue
+                target_fp = runner.config.workspace_dir / req_files[0]
+                target_fp.write_text(code_cand, encoding="utf-8")
+                ok_fb, fb_status = _verify_py_files_runtime(
+                    runner, overlay, session_dir, req_files, sim_script=None
+                )
+                if ok_fb:
+                    ok_files = True
+                    file_status = "recovered_from_code_block"
+                    break
+                target_fp.unlink(missing_ok=True)
         if not ok_files and s1_backup:
             for rel, content in s1_backup.items():
                 (runner.config.workspace_dir / rel).write_text(content, encoding="utf-8")
