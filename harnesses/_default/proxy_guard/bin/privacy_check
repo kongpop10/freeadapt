@@ -8,7 +8,7 @@ import json
 import sys
 from pathlib import Path
 
-from freeadapt.privacy import load_policy, scan_outbound_payload, scan_text, scrub_text
+from freeadapt.privacy import load_policy, merge_policies, scan_outbound_payload, scan_text, scrub_text
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,14 +17,22 @@ def main(argv: list[str] | None = None) -> int:
 
     for name in ("scan", "scrub"):
         p = sub.add_parser(name)
-        p.add_argument("--policy", default="/workspace/privacy_policy.json")
+        p.add_argument("--policy", action="append", default=[], help="Policy JSON path (repeatable; merges in order).")
         p.add_argument("--text-file", default="")
+        p.add_argument("--text", default=None, help="Inline text to scan or scrub.")
         if name == "scan":
             p.add_argument("--json-outbound", action="store_true", help="Scan only outbound fields of a JSON reply.")
 
     args = ap.parse_args(argv)
-    policy = load_policy(args.policy if args.policy else None)
-    text = Path(args.text_file).read_text(encoding="utf-8") if args.text_file else sys.stdin.read()
+    policy_paths = args.policy or ["/workspace/privacy_policy.json"]
+    loaded = [load_policy(p) for p in policy_paths if p and Path(p).is_file()]
+    policy = merge_policies(loaded) if loaded else load_policy(None)
+    if args.text is not None:
+        text = args.text
+    elif args.text_file:
+        text = Path(args.text_file).read_text(encoding="utf-8")
+    else:
+        text = sys.stdin.read()
 
     if args.cmd == "scrub":
         redacted, n = scrub_text(text, policy)

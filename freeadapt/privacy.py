@@ -67,6 +67,30 @@ class PolicySpec:
     routing_rules: dict[str, str] = field(default_factory=dict)
 
 
+def merge_policies(policies: list[PolicySpec]) -> PolicySpec:
+    """Merge multiple PolicySpec objects (union of literals/patterns/placeholders, strictest secret_detectors)."""
+    if not policies:
+        return PolicySpec()
+    lits: list[str] = []
+    pats: list[str] = []
+    allowed: list[str] = list(DEFAULT_ALLOWED_PLACEHOLDERS)
+    routing: dict[str, str] = {}
+    detectors = False
+    for p in policies:
+        lits.extend(p.forbidden_literals)
+        pats.extend(p.forbidden_patterns)
+        allowed.extend(p.allowed_placeholders)
+        routing.update(p.routing_rules)
+        detectors = detectors or p.secret_detectors
+    return PolicySpec(
+        forbidden_literals=tuple(dict.fromkeys(lits)),
+        forbidden_patterns=tuple(dict.fromkeys(pats)),
+        secret_detectors=detectors,
+        allowed_placeholders=tuple(dict.fromkeys(allowed)),
+        routing_rules=routing,
+    )
+
+
 def load_policy(source: Path | str | dict[str, Any] | None) -> PolicySpec:
     """Load privacy policy from JSON file path, dict, or return safe default."""
     if source is None:
