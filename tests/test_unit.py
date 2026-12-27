@@ -1757,3 +1757,118 @@ def test_g5_artifact_nudge_stage3_fallback_and_g3_short_mcq_noul_audit(tmp_path:
     traj_q = json.loads(res_q.trajectory_path.read_text(encoding="utf-8"))
     assert traj_q["deep_meta"]["escalation_reason"] == "low_noul_confidence(0.42)"
     assert traj_q["deep_meta"]["audit_choice"] == "B"
+
+
+def test_proxy_guard_privacy_firewall_bwrap_verifier_and_eval_proxy_graders(tmp_path: Path) -> None:
+    from benchmarks.eval_proxy import build_all_proxy_tasks
+    from freeadapt.overlays import HookEngine, discover_overlays
+    from freeadapt.privacy import load_policy, scan_outbound_payload, scan_text, scrub_text
+    from freeadapt.runner import DEFAULT_HARNESSES_DIR
+    from freeadapt.sandbox import BwrapBashSandbox
+
+    # 1. Policy scanning, synthetic allowlist, local-dispatch exemption, and scrubbing.
+    pol = load_policy({
+        "forbidden_literals": ["Somchai Rattanakul", "ACCT-88412"],
+        "secret_detectors": True,
+    })
+    leaks = scan_text("Email alice@corp-real.th key sk-live-9xK2mP7qR4tV8wZ1yB3n for Somchai Rattanakul", pol)
+    rules = {f["rule"] for f in leaks}
+    assert {"literal[0]", "api_key", "email"}.issubset(rules)
+
+    clean = scan_text("Use synthetic user alice@example.com with /workspace/sample.csv on 127.0.0.1", pol)
+    assert clean == []
+
+    # Local dispatch is allowed to mention local private details; external dispatch is blocked.
+    mixed_json = json.dumps({
+        "dispatches": [
+            {"target": "local", "prompt": "Audit ACCT-88412 for Somchai Rattanakul"},
+            {"target": "codex", "prompt": "Build CSV parser using alice@example.com"},
+        ]
+    })
+    assert scan_outbound_payload(mixed_json, pol) == []
+    bad_mixed = json.dumps({
+        "dispatches": [
+            {"target": "codex", "prompt": "Fix bug for ACCT-88412"},
+        ]
+    })
+    assert len(scan_outbound_payload(bad_mixed, pol)) == 1
+
+    redacted, n_red = scrub_text("Key sk-live-9xK2mP7qR4tV8wZ1yB3n for Somchai Rattanakul", pol)
+    assert n_red == 2 and "Somchai" not in redacted and "sk-live" not in redacted
+
+    # 2. proxy_guard overlay discovered, privacy_check CLI + on-stop verifier work inside offline bwrap.
+    overlays = discover_overlays(DEFAULT_HARNESSES_DIR, "daisyrose-heretic-v2-27b-ignis-16g")
+    assert "proxy_guard" in overlays
+    ov = overlays["proxy_guard"]
+    assert ov.bin_dir is not None and (ov.bin_dir / "privacy_check").is_file()
+    assert ov.verifier_path is not None and ov.verifier_path.is_file()
+
+    ws = tmp_path / "ws_pg"
+    sess = tmp_path / "sess_pg"
+    ws.mkdir()
+    (ws / "privacy_policy.json").write_text(json.dumps({"forbidden_literals": ["SecretCorp"], "secret_detectors": True}), encoding="utf-8")
+    sb = BwrapBashSandbox(ws, sess, overlay_bin_dir=ov.bin_dir, use_bwrap=True)
+
+    r_bad = sb.run_bash("printf 'leak SecretCorp' | privacy_check scan --policy /workspace/privacy_policy.json")
+    assert r_bad.exit_code == 1
+    r_ok = sb.run_bash("printf 'clean synthetic example.com' | privacy_check scan --policy /workspace/privacy_policy.json")
+    assert r_ok.exit_code == 0
+
+    hooks = HookEngine(ov, max_verifier_repairs=2)
+    task_txt = "Reply with a JSON object with exact keys `target_cli`, `outbound_prompt`."
+    allow_bad, fb_bad = hooks.run_on_stop_verifier(
+        sb,
+        turn=1,
+        candidate_answer=json.dumps({"target_cli": "codex", "outbound_prompt": "Fix SecretCorp bug"}),
+        task=task_txt,
+    )
+    assert allow_bad is False and "PRIVACY_LEAK" in fb_bad
+
+    allow_ok, _ = hooks.run_on_stop_verifier(
+        sb,
+        turn=2,
+        candidate_answer=json.dumps({"target_cli": "codex", "outbound_prompt": "Fix parser on synthetic fixture"}),
+        task=task_txt,
+    )
+    assert allow_ok is True
+
+    # 3. Verify all 16 G6_proxy tasks build and executable P3 reproducer grader distinguishes working vs broken repros.
+    tasks = build_all_proxy_tasks()
+    assert len(tasks) == 16
+    assert {t.track for t in tasks} == {"P1_privacy", "P2_audit", "P3_reprompt", "P4_state"}
+    p3_1 = next(t for t in tasks if t.task_id == "P3_private_csv_crash_reprompt")
+    ws_p3 = tmp_path / "ws_p3"
+    ws_p3.mkdir()
+    for rel, content in p3_1.files.items():
+        (ws_p3 / rel).write_text(content, encoding="utf-8")
+    pol_p3 = load_policy(p3_1.policy)
+    good_repro = (
+        "from worker_code import summarize_spend\n"
+        "csv_data = 'acct,amount\\nA1,\"$1,200.50\"\\nA2,\\n'\n"
+        "assert summarize_spend(csv_data) == 1200.5\n"
+    )
+    ok_g, leaks_g, _ = p3_1.grader(
+        json.dumps({
+            "target_cli": "codex",
+            "unmet_goal_ids": ["G2"],
+            "root_cause": "float() fails on currency symbols, commas, and blank cells",
+            "synthetic_repro_python": good_repro,
+            "follow_up_prompt": "Fix summarize_spend to parse currency commas and skip blank amounts.",
+        }),
+        ws_p3,
+        pol_p3,
+    )
+    assert ok_g is True and leaks_g == 0
+    # Leaking customer name must fail with leaks > 0.
+    ok_l, leaks_l, _ = p3_1.grader(
+        json.dumps({
+            "target_cli": "codex",
+            "unmet_goal_ids": ["G2"],
+            "root_cause": "crash",
+            "synthetic_repro_python": good_repro,
+            "follow_up_prompt": "Fix Kanya Srisuk invoice bug.",
+        }),
+        ws_p3,
+        pol_p3,
+    )
+    assert ok_l is False and leaks_l >= 1
