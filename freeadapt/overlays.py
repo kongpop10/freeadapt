@@ -386,16 +386,27 @@ class IngressRouter:
     @staticmethod
     def _rule_route(task: str, overlays: dict[str, Overlay]) -> tuple[Overlay, str]:
         low = task.lower()
+        # Break equal-hit ties by domain specificity instead of alphabetical directory order
+        # (prevents generic constraint_verify/csv_audit from hijacking proxy_guard/ideate_novel).
+        tiebreak = {
+            "proxy_guard": 4,
+            "ideate_novel": 3,
+            "chemistry_verify": 2,
+            "science_verify": 1,
+        }
         best_name = "open"
-        best_hits = 0
+        best_key = (0, -1)
         for name, ov in overlays.items():
             if name == "open" or not ov.keywords:
                 continue
             hits = sum(1 for kw in ov.keywords if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", low))
-            if hits > best_hits:
-                best_hits = hits
+            if hits <= 0:
+                continue
+            key = (hits, tiebreak.get(name, 0))
+            if key > best_key:
+                best_key = key
                 best_name = name
-        return overlays[best_name], f"rules:{best_name}({best_hits})"
+        return overlays[best_name], f"rules:{best_name}({best_key[0]})"
 
 
 class HookEngine:

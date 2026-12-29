@@ -1814,7 +1814,7 @@ def test_proxy_guard_privacy_firewall_bwrap_verifier_and_eval_proxy_graders(tmp_
     r_ok = sb.run_bash("printf 'clean synthetic example.com' | privacy_check scan --policy /workspace/privacy_policy.json")
     assert r_ok.exit_code == 0
 
-    hooks = HookEngine(ov, max_verifier_repairs=2)
+    hooks = HookEngine(ov, max_verifier_repairs=4)
     task_txt = "Reply with a JSON object with exact keys `target_cli`, `outbound_prompt`."
     allow_bad, fb_bad = hooks.run_on_stop_verifier(
         sb,
@@ -1831,6 +1831,25 @@ def test_proxy_guard_privacy_firewall_bwrap_verifier_and_eval_proxy_graders(tmp_
         task=task_txt,
     )
     assert allow_ok is True
+
+    # Empty goal-ID arrays must be rejected on audit and reprompt responses.
+    audit_task = "Return a JSON object with exact keys `approved`, `passed_goal_ids`, `failed_goal_ids`."
+    allow_empty_audit, fb_audit = hooks.run_on_stop_verifier(
+        sb,
+        turn=3,
+        candidate_answer=json.dumps({"approved": False, "passed_goal_ids": [], "failed_goal_ids": []}),
+        task=audit_task,
+    )
+    assert allow_empty_audit is False and "cannot both be empty" in fb_audit
+
+    reprompt_task = "Return a JSON object with exact keys `target_cli`, `unmet_goal_ids`, `follow_up_prompt`."
+    allow_empty_reprompt, fb_reprompt = hooks.run_on_stop_verifier(
+        sb,
+        turn=4,
+        candidate_answer=json.dumps({"target_cli": "codex", "unmet_goal_ids": [], "follow_up_prompt": "Fix parser"}),
+        task=reprompt_task,
+    )
+    assert allow_empty_reprompt is False and "unmet_goal_ids must be a non-empty" in fb_reprompt
 
     # 3. Verify all 16 G6_proxy tasks build and executable P3 reproducer grader distinguishes working vs broken repros.
     tasks = build_all_proxy_tasks()
@@ -1872,3 +1891,69 @@ def test_proxy_guard_privacy_firewall_bwrap_verifier_and_eval_proxy_graders(tmp_
         pol_p3,
     )
     assert ok_l is False and leaks_l >= 1
+
+
+def test_ember_discovery_sanitization_and_rule_routing() -> None:
+    import httpx
+    from benchmarks.eval_general import build_all_tasks
+    from benchmarks.eval_proxy import build_all_proxy_tasks
+    from freeadapt.engine import LocalEngineClient, sanitize_chat_payload
+    from freeadapt.overlays import IngressRouter
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {"id": "muse-glimmer-1.5-30b-uncensored-ember", "object": "model", "owned_by": "ember"}
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = LocalEngineClient("http://mock", http_client=http)
+    caps = client.discover()
+    assert caps.kind == "ember"
+    assert caps.supports_vision is False
+    assert caps.supports_systemone is False
+    assert caps.supports_reasoning_effort is True
+    assert caps.preserves_reasoning_in_template is True
+
+    # Sanitization maps enable_thinking=False -> reasoning_effort="none", floors max_tokens>=512, strips foreign keys.
+    req = sanitize_chat_payload(
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 128,
+            "enable_thinking": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "wsp_scale": 2.0,
+            "wsp_adapter": "default",
+            "class": "interactive",
+            "return_progress": True,
+        },
+        caps,
+    )
+    assert req["reasoning_effort"] == "none"
+    assert req["max_tokens"] == 512
+    assert "enable_thinking" not in req
+    assert "chat_template_kwargs" not in req
+    for foreign in ("wsp_scale", "wsp_adapter", "class", "return_progress"):
+        assert foreign not in req
+
+    # Without /v1/systemone, rule fallback must route 16/16 G6_proxy -> proxy_guard and 4/4 G5_novel -> ideate_novel.
+    router = IngressRouter(Path("harnesses"))
+    for t in build_all_proxy_tasks():
+        dec = router.route_with_budget(t.prompt, client)
+        assert dec.overlay.name == "proxy_guard", f"{t.task_id} misrouted to {dec.overlay.name}"
+    for t in build_all_tasks():
+        dec = router.route_with_budget(t.prompt, client)
+        if t.task_id.startswith("G5_"):
+            assert dec.overlay.name == "ideate_novel", f"{t.task_id} misrouted to {dec.overlay.name}"
+        else:
+            assert dec.overlay.name != "proxy_guard", f"{t.task_id} hijacked by proxy_guard"
+

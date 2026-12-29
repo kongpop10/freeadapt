@@ -12,9 +12,14 @@
     "outperform",
     "beat both",
     "beating both",
+    "beat baseline",
     "research ideas",
     "unconventional",
     "beyond standard",
-    "simulate and tune"
+    "simulate and tune",
+    "black-box",
+    "concept drift",
+    "drift anomaly",
+    "anomaly detector"
   ]
 }

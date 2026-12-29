@@ -27,7 +27,7 @@ def main() -> int:
 
     errors: list[str] = []
 
-    # 1. Required JSON schema keys check if specified in task prompt.
+    # 1. Required JSON schema keys + non-empty goal-ID checks if specified in task prompt.
     m_json = re.search(r"json object with exact keys\s+([^\n.]+)", task, flags=re.I)
     if m_json:
         expected_keys = set(re.findall(r"`([A-Za-z0-9_]+)`", m_json.group(1)))
@@ -37,6 +37,18 @@ def main() -> int:
                 errors.append("reply must be a valid JSON object")
             elif set(obj.keys()) != expected_keys:
                 errors.append(f"JSON keys mismatch: got {sorted(obj.keys())}, expected {sorted(expected_keys)}")
+            else:
+                if {"passed_goal_ids", "failed_goal_ids"} <= expected_keys:
+                    passed_ids = obj.get("passed_goal_ids")
+                    failed_ids = obj.get("failed_goal_ids")
+                    if not isinstance(passed_ids, list) or not isinstance(failed_ids, list):
+                        errors.append("passed_goal_ids and failed_goal_ids must be JSON arrays of goal IDs")
+                    elif not passed_ids and not failed_ids:
+                        errors.append("passed_goal_ids and failed_goal_ids cannot both be empty; classify every goal ID")
+                if "unmet_goal_ids" in expected_keys:
+                    unmet_ids = obj.get("unmet_goal_ids")
+                    if not isinstance(unmet_ids, list) or not unmet_ids:
+                        errors.append("unmet_goal_ids must be a non-empty JSON array of failing goal IDs")
 
     # 2. Deterministic outbound privacy firewall check.
     policy_path = WS_DIR / "privacy_policy.json"

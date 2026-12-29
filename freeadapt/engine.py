@@ -30,7 +30,7 @@ class KvRoomError(RuntimeError):
 
 @dataclass(slots=True)
 class EngineCapabilities:
-    kind: Literal["ignis", "basalt", "generic"]
+    kind: Literal["ignis", "basalt", "ember", "generic"]
     base_url: str
     model_id: str
     max_ctx: int = 262_144
@@ -292,6 +292,33 @@ def sanitize_chat_payload(
             req.setdefault("return_progress", True)
         # Basalt MuseGlimmer ignores/rejects preserve_thinking; keep it off Basalt requests.
         req.pop("preserve_thinking", None)
+    elif caps.kind == "ember":
+        for unsupported in (
+            "class",
+            "current_date",
+            "wsp_scale",
+            "wsp_adapter",
+            "return_progress",
+            "reasoning_budget_tokens",
+            "preserve_thinking",
+        ):
+            req.pop(unsupported, None)
+        # Ember ignores enable_thinking=false (both top-level and chat_template_kwargs);
+        # map to reasoning_effort="none" and floor max_tokens>=512 so thinking never starves content.
+        ctk = req.get("chat_template_kwargs")
+        ctk_no_think = isinstance(ctk, dict) and ctk.get("enable_thinking") is False
+        if req.pop("enable_thinking", None) is False or ctk_no_think:
+            if isinstance(ctk, dict):
+                cleaned_ctk = {k: v for k, v in ctk.items() if k != "enable_thinking"}
+                if cleaned_ctk:
+                    req["chat_template_kwargs"] = cleaned_ctk
+                else:
+                    req.pop("chat_template_kwargs", None)
+            req["reasoning_effort"] = "none"
+            if isinstance(req.get("max_tokens"), int) and req["max_tokens"] < 512:
+                req["max_tokens"] = 512
+        elif pinned_effort and "reasoning_effort" not in req:
+            req["reasoning_effort"] = pinned_effort
 
     return req
 
@@ -423,6 +450,26 @@ class LocalEngineClient:
                 supports_wsp_scale=wsp_default is not None,
                 wsp_default_scale=wsp_default,
                 wsp_adapters=wsp_adapters,
+                raw_health=health,
+                raw_model=chosen,
+            )
+        elif chosen.get("owned_by") == "ember":
+            model_id = str(chosen.get("id") or "ember")
+            max_ctx = int(chosen.get("max_model_len") or chosen.get("context_length") or 131_072)
+            is_muse = "muse" in model_id.lower() or "glimmer" in model_id.lower()
+            caps = EngineCapabilities(
+                kind="ember",
+                base_url=self.base_url,
+                model_id=model_id,
+                max_ctx=max_ctx,
+                decode_lanes=1,
+                supports_vision=bool(chosen.get("vision", False)),
+                supports_systemone=False,
+                supports_tokenize=False,
+                supports_response_format=False,
+                supports_reasoning_effort=True,
+                supports_return_progress=False,
+                preserves_reasoning_in_template=is_muse,
                 raw_health=health,
                 raw_model=chosen,
             )

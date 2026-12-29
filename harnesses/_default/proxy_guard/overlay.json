@@ -5,6 +5,11 @@
     "privacy_policy.json",
     "outbound_prompt",
     "follow_up_prompt",
+    "next_dispatches",
+    "goal_ledger",
+    "goals.json",
+    "worker_summary",
+    "worker_diff",
     "codex",
     "opencode",
     "agy",
@@ -13,7 +18,10 @@
     "negative constraint",
     "external cli",
     "delegate",
-    "synthetic reproducer"
+    "synthetic reproducer",
+    "reprompt",
+    "escalate",
+    "user's proxy"
   ],
   "tools": [
     "privacy_check scan --policy /workspace/privacy_policy.json --text-file <file> [--json-outbound] — exit 0 if zero leaks, 1 with findings",
